@@ -28,6 +28,6 @@ pkgbase = canon-ivec-driver
 	optdepends = simple-scan: scanning GUI
 	options = !debug
 	source = canon-ivec-driver-1.9.1.tar.gz::https://github.com/noble6/canon-universal-driver/archive/refs/tags/v1.9.1.tar.gz
-	sha256sums = 97773bc6f9ebe50bdd6e0724c104014f1f495ce196248ebe9f3910ebd9114677
+	sha256sums = 65669a6a0211e6ddcb09afc94969af39ca0178d851c2c4f9b9835776436bfb6c
 
 pkgname = canon-ivec-driver
