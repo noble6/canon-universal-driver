@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `canonctl setup --wifi` finds the printer on the network (home Wi-Fi, LAN or the printer's own Wireless Direct) and adds it as "Canon G3010 (Wi-Fi)", so print dialogs tell it apart from the USB queue. Wi-Fi printing and maintenance verified on a G3010.
+
 ## 1.9.2
 
 - `canonctl setup socket://IP` sets up the open driver over Wi-Fi / LAN (raw port 9100) with the model's own profile; `canonctl status` reads ink levels over IPP on such queues. Reported working on a G650 (#5).

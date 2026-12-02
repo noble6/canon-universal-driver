@@ -56,7 +56,7 @@ Some older models (for example the TS8000, TS5000, MG3600, G3000 and other print
 
 ## Open driver over Wi-Fi or LAN
 
-`canonctl setup` uses driverless IPP for network printers. To use the open driver instead (all paper types, maintenance, manual 2-sided), give it the printer's address: `canonctl setup socket://192.168.1.20`. Cancelling a job over the network closes the connection; it cannot reset the printer like over USB.
+`canonctl setup` uses driverless IPP for network printers. To use the open driver instead (all paper types, maintenance, manual 2-sided), run `canonctl setup --wifi`, which finds the printer on your network or on its own Wireless Direct Wi-Fi, or give it the address: `canonctl setup socket://192.168.1.20`. Cancelling a job over the network closes the connection; it cannot reset the printer like over USB.
 
 ## "Not supported yet" (G1000, iP2700 and similar)
 

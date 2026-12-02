@@ -24,6 +24,8 @@ Setup
                             found when URI is omitted; --model forces a profile
                             (e.g. --model "G3000 series", see "models");
                             socket://IP uses the open driver over Wi-Fi / LAN
+  setup --wifi              find the printer on the network (home Wi-Fi, LAN or
+                            the printer's own Wireless Direct) and set it up
   models [PATTERN]          list supported models
   doctor                    check the installation and common problems
   scan                      check/set up scanning (SANE)
@@ -106,6 +108,44 @@ if i >= 0:
 PY
 }
 
+# Addresses on the local networks (up to /24 each) that accept port 9100.
+# mDNS is often off or firewalled, and Wireless Direct does not need it.
+net_hosts() {
+    python3 - <<'PY' 2>/dev/null
+import concurrent.futures, ipaddress, json, socket, subprocess
+own, hosts = set(), {}
+for i in json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show', 'up'])):
+    if i.get('operstate') == 'DOWN' or i['ifname'].startswith(('lo', 'docker', 'br-', 'veth', 'virbr', 'tun', 'wg')):
+        continue
+    for a in i['addr_info']:
+        ip = ipaddress.ip_address(a['local'])
+        own.add(str(ip))
+        if ip.is_private:
+            net = ipaddress.ip_network(f"{ip}/{max(24, a['prefixlen'])}", strict=False)
+            hosts.update((str(h), 1) for h in net.hosts())
+def alive(h):
+    try:
+        socket.create_connection((h, 9100), 1.5).close()
+        return h
+    except OSError:
+        return None
+with concurrent.futures.ThreadPoolExecutor(64) as ex:
+    for h in ex.map(alive, [h for h in hosts if h not in own]):
+        if h:
+            print(h)
+PY
+}
+
+# First Canon IVEC printer on the local networks, as uri<TAB>device-id.
+find_wifi() {
+    local h id
+    for h in $(net_hosts); do
+        id=$(net_device_id "$h")
+        [[ $id == *MFG:Canon* && $id == *IVEC* ]] && { printf 'socket://%s\t%s\n' "$h" "$id"; return 0; }
+    done
+    return 1
+}
+
 generic_ppd() {
     if is_v1_device "$1"; then echo "$PPDDIR/Canon-IVEC_Generic_older_models-ivec.ppd"
     else echo "$PPDDIR/Canon-IVEC_Generic-ivec.ppd"; fi
@@ -161,16 +201,23 @@ cmd_models() {
 queue_name() { sed 's/^Canon //; s/[^A-Za-z0-9_-]/_/g; s/__*/_/g; s/_series$//; s/^/Canon_/' <<<"$1"; }
 
 cmd_setup() {
-    local uri="" name="" id="" mdl ppd force=""
+    local uri="" name="" id="" mdl ppd force="" wifi="" desc=""
     while [ $# -gt 0 ]; do
         case $1 in
             --name) name=$2; shift 2 ;;
             --model) force=$2; shift 2 ;;
+            --wifi) wifi=1; shift ;;
             *) uri=$1; shift ;;
         esac
     done
     local line
-    if [ -z "$uri" ]; then
+    if [ -n "$wifi" ] && [ -z "$uri" ]; then
+        info "Looking for the printer on the network..."
+        line=$(find_wifi) || die "no Canon printer found on the network; it must be on the same Wi-Fi (or join the printer's own Wi-Fi), or pass socket://IP"
+        uri=${line%%$'\t'*}
+        id=${line#*$'\t'}
+        info "Found $(mdl_of "$id") at $(socket_host "$uri")"
+    elif [ -z "$uri" ]; then
         # prefer our USB backend, then the stock one, then IPP over the network
         line=$(devices | awk -F'\t' '$1 ~ /^canonivec:/' | head -1)
         [ -n "$line" ] || line=$(devices | awk -F'\t' '$1 ~ /^usb:/' | head -1)
@@ -183,7 +230,7 @@ cmd_setup() {
         if [ -z "$id" ] && [[ $uri == socket:* ]]; then id=$(net_device_id "$(socket_host "$uri")"); fi
     fi
     mdl=$(mdl_of "$id")
-    [ -n "$name" ] || name=$(queue_name "${mdl:-${force:-Printer}}")
+    [ -n "$name" ] || name=$(queue_name "${mdl:-${force:-Printer}}")$([[ $uri == socket:* ]] && echo _WiFi)
 
     case $uri in
         usb:*|canonivec:*|socket:*)
@@ -206,9 +253,12 @@ cmd_setup() {
                 info "Please report the model (with: canonctl detect) so it can get its own profile"
             fi
             [ -n "$mdl" ] || mdl=$force
+            desc="Canon ${mdl:-printer}"
+            # tell it apart from the USB queue in print dialogs
+            [[ $uri != socket:* ]] || desc="${desc% series} (Wi-Fi)"
             info "Creating queue '$name' for $mdl on $uri"
             asroot lpadmin -p "$name" -E -v "$uri" -P "$ppd" -o printer-is-shared=false \
-                -D "Canon ${mdl:-printer}" || die "lpadmin failed"
+                -D "$desc" || die "lpadmin failed"
             ;;
         ipp:*|ipps:*|dnssd:*)
             info "Creating driverless queue '$name' on $uri"
