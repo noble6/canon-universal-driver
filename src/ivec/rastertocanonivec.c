@@ -20,12 +20,15 @@
 #include <cups/raster.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "ivec.h"
 #include "status.h"
@@ -54,6 +57,7 @@ typedef struct {
     int optimization;
     int manual_duplex;        /* no duplex unit: guided manual 2-sided */
     int manual_back_turned;   /* PPD default of CNManualBack */
+    int default_preview;      /* PPD default of CNPrintPreview */
     int borderless_cover;     /* fill the borderless print area completely */
     int base_res;             /* resolution the printable areas are given in */
     char quality_high[24], quality_draft[24], draft_media[256];
@@ -122,6 +126,7 @@ static int load_model(const char *path, model_t *m) {
             else if (!strcmp(key, "cnivecOptimization")) m->optimization = !strcasecmp(val, "True");
             else if (!strcmp(key, "cnivecManualDuplex")) m->manual_duplex = !strcasecmp(val, "True");
             else if (!strcmp(key, "DefaultCNManualBack")) m->manual_back_turned = !strcasecmp(val, "Turned");
+            else if (!strcmp(key, "DefaultCNPrintPreview")) m->default_preview = !strcasecmp(val, "True");
             else if (!strcmp(key, "cnivecBorderlessCover")) m->borderless_cover = !strcasecmp(val, "True");
             else if (!strcmp(key, "cnivecDraftMedia")) snprintf(m->draft_media, sizeof(m->draft_media), " %s ", val);
             else if (!strcmp(key, "DefaultResolution")) m->base_res = atoi(val);
@@ -413,6 +418,432 @@ static int wait_for_flip(const char *job_id, int tumble) {
     return rc;
 }
 
+static uint32_t be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Downsample a 600 dpi PWG Raster page buffer into a ~900 px wide binary PPM
+ * file so canon-print-preview can display it instantly. */
+static int write_preview_ppm(const char *path, const membuf_t *pwg) {
+    if (!pwg || !pwg->data || pwg->len < 4 + 1796 || memcmp(pwg->data, "RaS2", 4) != 0)
+        return -1;
+    const unsigned char *h = pwg->data + 4;
+    uint32_t w = be32(h + 372), ht = be32(h + 376), bpp = be32(h + 388) / 8;
+    if (w == 0 || ht == 0 || w > 30000 || ht > 40000 || (bpp != 1 && bpp != 3))
+        return -1;
+    uint32_t step = w > 1200 ? w / 900 : 1;
+    uint32_t ow = (w + step - 1) / step;
+    uint32_t oh = (ht + step - 1) / step;
+
+    unsigned char *line = malloc((size_t)w * bpp);
+    unsigned char *out_row = malloc((size_t)ow * 3);
+    if (!line || !out_row) { free(line); free(out_row); return -1; }
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(line); free(out_row); return -1; }
+    chmod(path, 0644);
+    fprintf(f, "P6\n%u %u\n255\n", ow, oh);
+
+    size_t pos = 4 + 1796, end = pwg->len;
+    const unsigned char *d = pwg->data;
+    uint32_t y = 0;
+    while (y < ht && pos < end) {
+        uint32_t rep = (uint32_t)d[pos++] + 1;
+        size_t lpos = 0, need = (size_t)w * bpp;
+        while (lpos < need && pos < end) {
+            unsigned char n = d[pos++];
+            if (n == 128) {
+                memset(line + lpos, 0xff, need - lpos);
+                lpos = need;
+            } else if (n < 128) {
+                size_t run = (size_t)n + 1;
+                if (pos + bpp > end) break;
+                for (size_t k = 0; k < run && lpos + bpp <= need; k++, lpos += bpp)
+                    memcpy(line + lpos, d + pos, bpp);
+                pos += bpp;
+            } else {
+                size_t cnt = (size_t)(257 - n) * bpp;
+                if (pos + cnt > end) cnt = end - pos;
+                size_t cp = lpos + cnt <= need ? cnt : need - lpos;
+                memcpy(line + lpos, d + pos, cp);
+                lpos += cp;
+                pos += cnt;
+            }
+        }
+        int row_built = 0;
+        for (uint32_t r = 0; r < rep && y < ht; r++, y++) {
+            if (y % step != 0) continue;
+            if (!row_built) {
+                if (bpp == 3) {
+                    for (uint32_t x = 0, ox = 0; x < w && ox < ow; x += step, ox++) {
+                        out_row[3 * ox]     = line[3 * x];
+                        out_row[3 * ox + 1] = line[3 * x + 1];
+                        out_row[3 * ox + 2] = line[3 * x + 2];
+                    }
+                } else {
+                    for (uint32_t x = 0, ox = 0; x < w && ox < ow; x += step, ox++) {
+                        unsigned char v = line[x];
+                        out_row[3 * ox] = out_row[3 * ox + 1] = out_row[3 * ox + 2] = v;
+                    }
+                }
+                row_built = 1;
+            }
+            fwrite(out_row, 1, (size_t)ow * 3, f);
+        }
+    }
+    fclose(f);
+    free(line);
+    free(out_row);
+    return 0;
+}
+
+static const size_entry_t *find_size_by_name(const model_t *m, const char *name) {
+    if (!name || !*name) return NULL;
+    for (int i = 0; i < m->nsizes; i++)
+        if (!strcasecmp(m->sizes[i].name, name)) return &m->sizes[i];
+    return NULL;
+}
+
+/* Re-scale an already-rendered PWG Raster page to a new paper size chosen
+ * interactively inside canon-print-preview. */
+static int rescale_pwg_page(membuf_t *pwg, const size_entry_t *size, int base_res, int cover) {
+    if (!pwg || !pwg->data || pwg->len < 4 + 1796 || memcmp(pwg->data, "RaS2", 4) != 0)
+        return -1;
+    const unsigned char *hdr = pwg->data + 4;
+    uint32_t in_w = be32(hdr + 372), in_h = be32(hdr + 376), bpp = be32(hdr + 388) / 8;
+    if (in_w == 0 || in_h == 0 || in_w > 20000 || in_h > 30000 || (bpp != 1 && bpp != 3))
+        return -1;
+
+    unsigned char *src = malloc((size_t)in_w * in_h * 3);
+    unsigned char *line = malloc((size_t)in_w * bpp);
+    if (!src || !line) { free(src); free(line); return -1; }
+
+    size_t pos = 4 + 1796, end = pwg->len, need = (size_t)in_w * bpp;
+    const unsigned char *d = pwg->data;
+    uint32_t y = 0;
+    while (y < in_h && pos < end) {
+        uint32_t rep = (uint32_t)d[pos++] + 1;
+        size_t lpos = 0;
+        while (lpos < need && pos < end) {
+            unsigned char n = d[pos++];
+            if (n == 128) {
+                memset(line + lpos, 0xff, need - lpos);
+                lpos = need;
+            } else if (n < 128) {
+                size_t run = (size_t)n + 1;
+                if (pos + bpp > end) break;
+                for (size_t k = 0; k < run && lpos + bpp <= need; k++, lpos += bpp)
+                    memcpy(line + lpos, d + pos, bpp);
+                pos += bpp;
+            } else {
+                size_t cnt = (size_t)(257 - n) * bpp;
+                if (pos + cnt > end) cnt = end - pos;
+                size_t cp = lpos + cnt <= need ? cnt : need - lpos;
+                memcpy(line + lpos, d + pos, cp);
+                lpos += cp;
+                pos += cnt;
+            }
+        }
+        for (uint32_t r = 0; r < rep && y < in_h; r++, y++) {
+            unsigned char *dst_row = src + (size_t)y * in_w * 3;
+            if (bpp == 3) {
+                memcpy(dst_row, line, (size_t)in_w * 3);
+            } else {
+                for (uint32_t x = 0; x < in_w; x++)
+                    dst_row[3 * x] = dst_row[3 * x + 1] = dst_row[3 * x + 2] = line[x];
+            }
+        }
+    }
+    free(line);
+
+    long out_w = size->print_w, out_h = size->print_h;
+    long dst_w, dst_h, ofs_w, ofs_h;
+    if (cover) {
+        double k = (double)out_w / in_w > (double)out_h / in_h ? (double)out_w / in_w : (double)out_h / in_h;
+        dst_w = (long)(in_w * k + 0.5);
+        dst_h = (long)(in_h * k + 0.5);
+        ofs_w = (out_w - dst_w) / 2;
+        ofs_h = (out_h - dst_h) / 2;
+    } else if ((double)out_w / in_w < (double)out_h / in_h) {
+        dst_w = out_w;
+        dst_h = (long)((double)in_h * out_w / in_w + 0.5);
+        ofs_w = 0;
+        ofs_h = (out_h - dst_h) / 2;
+    } else {
+        dst_w = (long)((double)in_w * out_h / in_h + 0.5);
+        dst_h = out_h;
+        ofs_w = (out_w - dst_w) / 2;
+        ofs_h = 0;
+    }
+
+    cups_page_header2_t hh;
+    memset(&hh, 0, sizeof(hh));
+    hh.HWResolution[0] = hh.HWResolution[1] = (unsigned)base_res;
+    hh.PageSize[0] = (unsigned)(size->width + 0.5f);
+    hh.PageSize[1] = (unsigned)(size->length + 0.5f);
+    hh.cupsImagingBBox[0] = 0;
+    hh.cupsImagingBBox[1] = 0;
+    hh.cupsImagingBBox[2] = size->width;
+    hh.cupsImagingBBox[3] = size->length;
+
+    membuf_t out_buf = { 0 };
+    cups_raster_t *cr = open_pwg(&out_buf, &hh, out_w, out_h, bpp == 1);
+    unsigned char *orow = malloc((size_t)out_w * 3);
+    unsigned char *grow = malloc((size_t)out_w);
+    int rc = (!cr || !orow || !grow) ? -1 : 0;
+
+    for (long oy = 0; oy < out_h && rc == 0; oy++) {
+        memset(orow, 255, (size_t)out_w * 3);
+        if (oy >= ofs_h && oy < ofs_h + dst_h) {
+            long sy = src_index(oy - ofs_h, in_h, dst_h);
+            const unsigned char *srow = src + (size_t)sy * in_w * 3;
+            long x0 = ofs_w > 0 ? ofs_w : 0, x1 = ofs_w + dst_w < out_w ? ofs_w + dst_w : out_w;
+            for (long ox = x0; ox < x1; ox++) {
+                const unsigned char *sp = srow + src_index(ox - ofs_w, in_w, dst_w) * 3;
+                orow[3 * ox] = sp[0]; orow[3 * ox + 1] = sp[1]; orow[3 * ox + 2] = sp[2];
+            }
+        }
+        if (bpp == 1) {
+            to_gray(orow, grow, out_w);
+            if (cupsRasterWritePixels(cr, grow, (unsigned)out_w) == 0) rc = -1;
+        } else {
+            if (cupsRasterWritePixels(cr, orow, (unsigned)(out_w * 3)) == 0) rc = -1;
+        }
+    }
+    if (cr) cupsRasterClose(cr);
+    free(src); free(orow); free(grow);
+    if (rc == 0) {
+        patch_image_box(&out_buf, &hh);
+        free(pwg->data);
+        *pwg = out_buf;
+    } else {
+        free(out_buf.data);
+    }
+    return rc;
+}
+
+static int clamp_int(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void build_tone_lut(int brightness, int shadows, int contrast,
+                           unsigned char lut[256], double lut_f[256]) {
+    brightness = clamp_int(brightness, -50, 80);
+    shadows = clamp_int(shadows, 0, 50);
+    contrast = clamp_int(contrast, -50, 50);
+    double inv_gamma = pow(2.0, -brightness / 55.0);
+    double s_toe = shadows / 100.0;
+    double k = contrast / 350.0;
+    lut[0] = 0;
+    lut_f[0] = 0.0;
+    lut[255] = 255;
+    lut_f[255] = 255.0;
+    for (int i = 1; i < 255; i++) {
+        double u = i / 255.0;
+        if (s_toe > 0.0) {
+            double om = 1.0 - u;
+            u += s_toe * om * om * om * sqrt(u);
+            if (u > 1.0) u = 1.0;
+        }
+        double y = pow(u, inv_gamma);
+        double v = y - k * sin(6.28318530717958647692 * y);
+        if (v < 0.0) v = 0.0;
+        if (v > 1.0) v = 1.0;
+        lut_f[i] = v * 255.0;
+        lut[i] = (unsigned char)clamp_int((int)(lut_f[i] + 0.5), 0, 255);
+    }
+}
+
+static inline void map_rgb_pixel(unsigned char *p, const unsigned char lut[256], const double lut_f[256]) {
+    unsigned char r = p[0], g = p[1], b = p[2];
+    if (r == g && g == b) {
+        p[0] = p[1] = p[2] = lut[r];
+        return;
+    }
+    int lum = (54 * r + 183 * g + 18 * b + 128) >> 8;
+    if (lum <= 0) {
+        p[0] = lut[r]; p[1] = lut[g]; p[2] = lut[b];
+        return;
+    }
+    double ratio = lut_f[lum] / (double)lum;
+    double sr = r * ratio; if (sr > 255.0) sr = 255.0;
+    double sg = g * ratio; if (sg > 255.0) sg = 255.0;
+    double sb = b * ratio; if (sb > 255.0) sb = 255.0;
+    p[0] = (unsigned char)clamp_int((int)(0.5 * lut[r] + 0.5 * sr + 0.5), 0, 255);
+    p[1] = (unsigned char)clamp_int((int)(0.5 * lut[g] + 0.5 * sg + 0.5), 0, 255);
+    p[2] = (unsigned char)clamp_int((int)(0.5 * lut[b] + 0.5 * sb + 0.5), 0, 255);
+}
+
+/* Lightroom-style Print Adjustment: in-place pinned-endpoint tone curve
+ * (0 -> 0 pure black, 255 -> 255 paper white) on PWG Raster PackBits runs. */
+static int apply_pwg_tone_curve(membuf_t *pwg, int brightness, int shadows, int contrast) {
+    brightness = clamp_int(brightness, -50, 80);
+    shadows = clamp_int(shadows, 0, 50);
+    contrast = clamp_int(contrast, -50, 50);
+    if (brightness == 0 && shadows == 0 && contrast == 0) return 0;
+    if (!pwg || !pwg->data || pwg->len < 4 + 1796 || memcmp(pwg->data, "RaS2", 4) != 0)
+        return -1;
+    const unsigned char *hdr = pwg->data + 4;
+    uint32_t in_w = be32(hdr + 372), in_h = be32(hdr + 376), bpp = be32(hdr + 388) / 8;
+    if (in_w == 0 || in_h == 0 || (bpp != 1 && bpp != 3))
+        return -1;
+
+    unsigned char lut[256];
+    double lut_f[256];
+    build_tone_lut(brightness, shadows, contrast, lut, lut_f);
+
+    size_t pos = 4 + 1796, end = pwg->len, need = (size_t)in_w * bpp;
+    unsigned char *d = pwg->data;
+    uint32_t y = 0;
+    while (y < in_h && pos < end) {
+        uint32_t rep = (uint32_t)d[pos++] + 1;
+        size_t lpos = 0;
+        while (lpos < need && pos < end) {
+            unsigned char n = d[pos++];
+            if (n == 128) {
+                lpos = need;
+            } else if (n < 128) {
+                size_t run = (size_t)n + 1;
+                if (pos + bpp > end) break;
+                if (bpp == 3) map_rgb_pixel(d + pos, lut, lut_f);
+                else d[pos] = lut[d[pos]];
+                pos += bpp;
+                lpos += run * bpp;
+            } else {
+                size_t npx = (size_t)(257 - n);
+                size_t cnt = npx * bpp;
+                if (pos + cnt > end) {
+                    cnt = end - pos;
+                    npx = cnt / bpp;
+                }
+                if (bpp == 3) {
+                    for (size_t k = 0; k < npx; k++)
+                        map_rgb_pixel(d + pos + k * 3, lut, lut_f);
+                } else {
+                    for (size_t k = 0; k < npx; k++)
+                        d[pos + k] = lut[d[pos + k]];
+                }
+                pos += cnt;
+                lpos += cnt;
+            }
+        }
+        y += rep;
+    }
+    return 0;
+}
+
+static void write_json_str(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; s && *s; s++) {
+        if (*s == '"' || *s == '\\') fputc('\\', f);
+        if ((unsigned char)*s >= 32) fputc(*s, f);
+    }
+    fputc('"', f);
+}
+
+/* Windows-style Print Preview: write downsampled page PPMs + job metadata to
+ * /run/canon-ivec and wait for the desktop preview window to create
+ * approve-<job_id> (with optional size/media/quality/monochrome overrides) or
+ * cancel-<job_id>.  Returns 0 to print, -1 to abort without printing. */
+static int wait_for_preview(const char *job_id, const char *user, const char *title,
+                            const model_t *m, ivec_page_config_t *cfg, int cover_ok,
+                            const char *size_name, const char *media_name, const char *quality_name,
+                            int *boost_bright, int *boost_shadows, int *boost_contrast, int *out_copies,
+                            membuf_t *pages, int npages) {
+    const char *dir = getenv("CANON_IVEC_RUNDIR") ? getenv("CANON_IVEC_RUNDIR") : FLIP_DIR;
+    char meta[256], approve[256], cancel_f[256], ppm[256];
+    snprintf(meta, sizeof(meta), "%s/preview-%s.json", dir, job_id);
+    snprintf(approve, sizeof(approve), "%s/approve-%s", dir, job_id);
+    snprintf(cancel_f, sizeof(cancel_f), "%s/cancel-%s", dir, job_id);
+    unlink(approve);
+    unlink(cancel_f);
+
+    for (int i = 0; i < npages; i++) {
+        snprintf(ppm, sizeof(ppm), "%s/preview-%s-%d.ppm", dir, job_id, i + 1);
+        write_preview_ppm(ppm, &pages[i]);
+    }
+    FILE *mf = fopen(meta, "w");
+    if (mf) {
+        chmod(meta, 0644);
+        fprintf(mf, "{\n  \"job_id\": "); write_json_str(mf, job_id);
+        fprintf(mf, ",\n  \"user\": "); write_json_str(mf, user ? user : "");
+        fprintf(mf, ",\n  \"title\": "); write_json_str(mf, title ? title : "");
+        fprintf(mf, ",\n  \"pages\": %d", npages);
+        fprintf(mf, ",\n  \"copies\": %d", out_copies ? *out_copies : 1);
+        fprintf(mf, ",\n  \"page_size\": "); write_json_str(mf, size_name ? size_name : "");
+        fprintf(mf, ",\n  \"pwg_size\": "); write_json_str(mf, cfg->papersize ? cfg->papersize : "");
+        fprintf(mf, ",\n  \"media_type\": "); write_json_str(mf, media_name ? media_name : "");
+        fprintf(mf, ",\n  \"papertype\": "); write_json_str(mf, cfg->papertype ? cfg->papertype : "");
+        fprintf(mf, ",\n  \"quality\": "); write_json_str(mf, quality_name ? quality_name : "Normal");
+        fprintf(mf, ",\n  \"brightness\": %d", boost_bright ? *boost_bright : 0);
+        fprintf(mf, ",\n  \"shadows\": %d", boost_shadows ? *boost_shadows : 0);
+        fprintf(mf, ",\n  \"contrast\": %d", boost_contrast ? *boost_contrast : 0);
+        fprintf(mf, ",\n  \"borderless\": %s", cfg->borderless ? "true" : "false");
+        fprintf(mf, ",\n  \"monochrome\": %s", cfg->monochrome ? "true" : "false");
+        fprintf(mf, ",\n  \"duplex\": %s\n}\n", cfg->duplex ? "true" : "false");
+        fclose(mf);
+    }
+
+    fflush(stdout);
+    fprintf(stderr, "STATE: +media-needed-warning\n");
+    fprintf(stderr, "WARNING: Job %s: print preview ready (%d page%s). Review the preview window and press Print or Cancel.\n",
+            job_id, npages, npages == 1 ? "" : "s");
+
+    int rc = -1;
+    for (int ticks = 0; ticks < 18000 && !canceled; ticks++) {
+        if (access(cancel_f, F_OK) == 0) {
+            canceled = 1;
+            rc = -1;
+            break;
+        }
+        if (access(approve, F_OK) == 0) {
+            FILE *af = fopen(approve, "r");
+            if (af) {
+                char line[128], k[64], v[64];
+                while (fgets(line, sizeof(line), af)) {
+                    line[strcspn(line, "\r\n")] = 0;
+                    if (sscanf(line, "%63[^=]=%63s", k, v) == 2) {
+                        if (!strcmp(k, "monochrome")) cfg->monochrome = atoi(v) != 0;
+                        else if (!strcmp(k, "brightness") && boost_bright) *boost_bright = clamp_int(atoi(v), -50, 80);
+                        else if (!strcmp(k, "shadows") && boost_shadows) *boost_shadows = clamp_int(atoi(v), 0, 50);
+                        else if (!strcmp(k, "contrast") && boost_contrast) *boost_contrast = clamp_int(atoi(v), -50, 50);
+                        else if (!strcmp(k, "copies") && out_copies) *out_copies = clamp_int(atoi(v), 1, 99);
+                        else if (!strcmp(k, "media")) cfg->papertype = media_for(m, v);
+                        else if (!strcmp(k, "quality")) {
+                            if (!strcasecmp(v, "High") && m->quality_high[0]) cfg->printquality = m->quality_high;
+                            else if (!strcasecmp(v, "Normal")) cfg->printquality = NULL;
+                        } else if (!strcmp(k, "size") && (!size_name || strcasecmp(v, size_name) != 0)) {
+                            const size_entry_t *ns = find_size_by_name(m, v);
+                            if (ns) {
+                                cfg->papersize = ns->pwg;
+                                cfg->borderless = ns->borderless;
+                                for (int i = 0; i < npages; i++)
+                                    rescale_pwg_page(&pages[i], ns, m->base_res, cover_ok && ns->borderless);
+                            }
+                        }
+                    }
+                }
+                fclose(af);
+            }
+            rc = 0;
+            break;
+        }
+        usleep(200000);
+    }
+
+    unlink(approve);
+    unlink(cancel_f);
+    unlink(meta);
+    for (int i = 0; i < npages; i++) {
+        snprintf(ppm, sizeof(ppm), "%s/preview-%s-%d.ppm", dir, job_id, i + 1);
+        unlink(ppm);
+    }
+    fprintf(stderr, "STATE: -media-needed-warning\n");
+    if (rc) fprintf(stderr, "INFO: Print job %s cancelled in preview\n", job_id);
+    else fprintf(stderr, "INFO: Print job %s approved in preview\n", job_id);
+    return rc;
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 6 || argc > 7) {
         fprintf(stderr, "Usage: %s job-id user title copies options [file]\n", argv[0]);
@@ -460,8 +891,20 @@ int main(int argc, char *argv[]) {
     const char *mb = cupsGetOption("CNManualBack", nopts, opts);
     /* CNBorderlessCover=False restores Canon's fit (used by the comparison tests) */
     const char *bc = cupsGetOption("CNBorderlessCover", nopts, opts);
+    const char *pv = cupsGetOption("CNPrintPreview", nopts, opts);
+    const char *spv = cupsGetOption("CNSkipPreview", nopts, opts);
+    const char *pb = cupsGetOption("CNPrintBrightness", nopts, opts);
+    const char *pshad = cupsGetOption("CNPrintShadows", nopts, opts);
+    const char *pc = cupsGetOption("CNPrintContrast", nopts, opts);
+    int boost_bright = pb ? clamp_int(atoi(pb), -50, 80) : 0;
+    int boost_shadows = pshad ? clamp_int(atoi(pshad), 0, 50) : 0;
+    int boost_contrast = pc ? clamp_int(atoi(pc), -50, 50) : 0;
+    int preview_copies = 1;
+    int preview = (spv && !strcasecmp(spv, "True")) ? 0 : (pv ? !strcasecmp(pv, "True") : m->default_preview);
+    if (preview || boost_bright != 0 || boost_shadows != 0 || boost_contrast != 0) hold = 1;
     int cover_ok = bc ? !strcasecmp(bc, "True") : m->borderless_cover;
     int back_turned = mb ? !strcasecmp(mb, "Turned") : m->manual_back_turned;
+    char first_size_name[48] = "", first_media_name[48] = "", first_quality_name[24] = "Normal";
     ivec_page_config_t cfg = { 0 };
     cups_page_header2_t h;
 
@@ -474,6 +917,8 @@ int main(int argc, char *argv[]) {
             break;
         }
         if (npages == 0) {
+            snprintf(first_size_name, sizeof(first_size_name), "%s", size->name);
+            snprintf(first_media_name, sizeof(first_media_name), "%s", h.MediaType[0] ? h.MediaType : m->default_media);
             cfg.papersize = size->pwg;
             cfg.papertype = media_for(m, h.MediaType);
             cfg.borderless = size->borderless;
@@ -487,6 +932,7 @@ int main(int argc, char *argv[]) {
                 hold = 1;
             }
             const char *qc = quality_choice(m, nopts, opts);
+            snprintf(first_quality_name, sizeof(first_quality_name), "%s", qc);
             if (!strcasecmp(qc, "High") && m->quality_high[0]) {
                 cfg.printquality = m->quality_high;
             } else if (!strcasecmp(qc, "Draft") && m->quality_draft[0]) {
@@ -546,9 +992,31 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "PAGE: %d 1\n", npages);
     }
 
+    if (rc == 0 && npages > 0 && preview) {
+        if (m->optimization && !gray_req) cfg.monochrome = job_gray;
+        membuf_t *pv_pages = (m->optimization && (gray_req || job_gray)) ? gray : color;
+        if (wait_for_preview(argv[1], argv[2], argv[3], m, &cfg, cover_ok,
+                             first_size_name, first_media_name, first_quality_name,
+                             &boost_bright, &boost_shadows, &boost_contrast, &preview_copies,
+                             pv_pages, npages) != 0) {
+            canceled = 1;
+        }
+    }
+
+    if (rc == 0 && !canceled && npages > 0 &&
+        (boost_bright != 0 || boost_shadows != 0 || boost_contrast != 0)) {
+        membuf_t *adj_pages = (m->optimization && (gray_req || job_gray)) ? gray : color;
+        fprintf(stderr, "INFO: Applying print tone compensation (brightness=%+d, shadows=%+d, contrast=%+d)\n",
+                boost_bright, boost_shadows, boost_contrast);
+        for (int i = 0; i < npages; i++)
+            apply_pwg_tone_curve(&adj_pages[i], boost_bright, boost_shadows, boost_contrast);
+    }
+
     if (rc == 0 && npages == 0) {
         fprintf(stderr, "ERROR: No pages found\n");
         rc = 1;
+    } else if (canceled) {
+        /* preview cancelled or SIGTERM received before sending */
     } else if (rc == 0 && manual) {
         if (m->optimization && !gray_req) cfg.monochrome = job_gray;
         membuf_t *pages = (m->optimization && (gray_req || job_gray)) ? gray : color;
@@ -559,14 +1027,19 @@ int main(int argc, char *argv[]) {
             if (send_job(&job, &cfg, pages, npages, 1, 2)) rc = 1;
         }
     } else if (rc == 0 && hold) {
-        cfg.monochrome = job_gray;
-        fprintf(stderr, "INFO: Job is %s\n", job_gray ? "grayscale only" : "colour");
+        if (m->optimization && !gray_req) cfg.monochrome = job_gray;
+        int use_gray_buf = m->optimization && (gray_req || job_gray);
+        fprintf(stderr, "INFO: Job is %s\n", cfg.monochrome ? "grayscale only" : "colour");
         if (ivec_start_job(&job) || ivec_set_configuration(&job, &cfg)) rc = 1;
         started = 1;
-        for (int i = 0; i < npages && rc == 0; i++) {
-            membuf_t *p = job_gray ? &gray[i] : &color[i];
-            if (ivec_send_page(&job, i + 1 < npages, p->data, p->len)) rc = 1;
-            else fprintf(stderr, "PAGE: %d 1\n", i + 1);
+        int sent = 0, total = npages * preview_copies;
+        for (int cp = 0; cp < preview_copies && rc == 0; cp++) {
+            for (int i = 0; i < npages && rc == 0; i++) {
+                sent++;
+                membuf_t *p = use_gray_buf ? &gray[i] : &color[i];
+                if (ivec_send_page(&job, sent < total, p->data, p->len)) rc = 1;
+                else fprintf(stderr, "PAGE: %d 1\n", sent);
+            }
         }
     } else if (rc == 0) {
         membuf_t *p = (m->optimization && gray_req) ? &gray[npages - 1] : &color[npages - 1];
