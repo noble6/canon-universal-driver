@@ -108,6 +108,12 @@ def parse_ref(path):
     }
 
 
+# device IDs reported by users for models Canon's data has none for
+REPORTED_IDS = {
+    'canong600': 'MFG:Canon;CMD:IVEC;SOJ:CHMP,CHMPu,CLS;MDL:G600 series;CLS:PRINTER;DES:Canon G600 series;',
+}
+
+
 def generic(models, v1=False):
     """Conservative profile for IVEC printers not in the list: the common
     office sizes with the smallest printable area any known model uses.
@@ -160,6 +166,7 @@ def main(out_path):
         ref = parse_ref(os.path.join(W, 'refall', key + '.bin'))
         devid = re.search(r'(MFG:[^\n]*?;)\s*\n', caps)
         devid = devid.group(1) if devid else ''
+        devid = devid or REPORTED_IDS.get(key, '')
         mdl = re.search(r'MDL:([^;]+);', devid)
 
         # borderless overhang per paper size: top, left, bottom, right in 1/100 mm

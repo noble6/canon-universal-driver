@@ -23,6 +23,21 @@ for m in json.load(open('$ROOT/models/ivec_models.json'))['models']:
         print(f\"{m['protocol']}\t{m['device_id']}\")")
 expect "V1 rule matches all $n known device IDs" "$bad" 0
 
+# printers that only take BJRaster3 (reported device IDs, issues 3, 4 and 5)
+bjr() { is_bjraster_only "$1" && echo yes || echo no; }
+expect "G1000 is BJRaster only" "$(bjr 'MFG:Canon;CMD:BJL,BJRaster3,BSCCe,IVEC,IVECPLI;MDL:G1000 series;CLS:PRINTER;')" yes
+expect "iP2700 is BJRaster only" "$(bjr 'MFG:Canon;CMD:BJL,BJRaster3,BSCCe,IVEC,IVECPLI;SOJ:TXT01;MDL:iP2700 series;')" yes
+expect "G600 network ID is not" "$(bjr 'MFG:Canon;CMD:IVEC;SOJ:CHMP,CHMPu,CLS;MDL:G600 series;')" no
+bad=0 n=0
+while read -r id; do n=$((n + 1)); is_bjraster_only "$id" && { echo "  $id"; bad=1; }; done < <(python3 -c "
+import json
+for m in json.load(open('$ROOT/models/ivec_models.json'))['models']:
+    if 'MFG:' in m['device_id']: print(m['device_id'])")
+[ "$n" -gt 50 ] || bad=empty
+expect "no profiled model is BJRaster only" "$bad" 0
+expect "G600 found by device ID" "$(basename "$(ppd_for_mdl 'G600 series')")" Canon-G600_series-ivec.ppd
+expect "socket host" "$(socket_host socket://192.168.1.5:9100/)" 192.168.1.5
+
 # capability check (exits non-zero when refused)
 supported() { ( queue_ppd() { echo "$ROOT/out/ppd/$1"; }; check_supported "$@" ) 2>/dev/null && echo yes || echo no; }
 g=Canon-G3010_series-ivec.ppd ts=Canon-TS8000_series-ivec.ppd

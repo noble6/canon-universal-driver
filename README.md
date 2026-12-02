@@ -19,7 +19,7 @@ If you kept a Windows partition only because your Canon printer or its maintenan
 - **Print quality** Draft / Normal / High in every print dialog.
 - **Canon Photo Print**, a photo printing app like Canon's Photo Garden: borderless 4x6 / 5x7 / A4, several photos per sheet, photo paper and High quality set up for you, with a live preview.
 - **Right-click Print** in Dolphin (KDE) for PDFs, images, text and office documents, including 2-sided and grayscale.
-- **Android too:** the IVEC Print app adds USB-connected printers to every app's Print menu on phones, tablets and Android desktops, with the same model profiles, 2-sided printing, quality settings and maintenance. No root needed. See [android/README.md](android/README.md).
+- **Android too:** the IVEC Print app adds USB and Wi-Fi printers to every app's Print menu on phones, tablets and Android desktops, with the same model profiles, 2-sided printing, quality settings and maintenance. No root needed. See [android/README.md](android/README.md).
 - **Works everywhere printing works:** LibreOffice, Firefox, Chrome, GTK and Qt apps, and the `lp` command line all see the printer and its options.
 
 ## Install

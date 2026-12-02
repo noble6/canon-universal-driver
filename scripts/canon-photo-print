@@ -26,7 +26,7 @@ except ImportError:
     np = None
 
 try:
-    from PySide6.QtCore import QMarginsF, QPointF, QRectF, QSize, QSizeF, Qt, QTimer
+    from PySide6.QtCore import QLibraryInfo, QMarginsF, QPointF, QRectF, QSize, QSizeF, Qt, QTimer
     from PySide6.QtGui import (QColor, QFont, QIcon, QImage, QImageReader, QPageLayout, QPageSize, QPainter,
                                QPdfWriter, QPen, QPixmap)
     from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
@@ -174,9 +174,17 @@ def load_image(path):
 
 @lru_cache(maxsize=64)
 def preview_source(path):
-    """Downscaled copy for the on-screen preview."""
-    img = load_image(path)
-    if img is not None and max(img.width(), img.height()) > 1400:
+    """Downscaled copy for the on-screen preview and the photo list.  Decoding
+    at the target size (JPEG can) is much faster than scaling afterwards."""
+    r = QImageReader(path)
+    r.setAutoTransform(True)
+    size = r.size()
+    if size.isValid() and max(size.width(), size.height()) > 1400:
+        r.setScaledSize(size.scaled(1400, 1400, Qt.KeepAspectRatio))
+    img = r.read()
+    if img.isNull():
+        return None
+    if max(img.width(), img.height()) > 1400:       # format without a size header
         img = img.scaled(1400, 1400, Qt.KeepAspectRatio, Qt.SmoothTransformation)
     return img
 
@@ -522,8 +530,9 @@ class PhotoPrint(QMainWindow):
     # photos
     def add_files(self, files):
         for f in files:
-            if os.path.isfile(f) and load_image(f) is not None:
-                item = QListWidgetItem(QIcon(QPixmap.fromImage(load_image(f).scaled(
+            img = preview_source(f) if os.path.isfile(f) else None
+            if img is not None:
+                item = QListWidgetItem(QIcon(QPixmap.fromImage(img.scaled(
                     96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation))), os.path.basename(f))
                 item.setData(Qt.UserRole, f)
                 self.list.addItem(item)
@@ -707,6 +716,17 @@ class PhotoPrint(QMainWindow):
             os.unlink(pdf)
 
 
+def use_desktop_file_dialog():
+    """PySide6 wheels have no KDE platform theme; use the desktop portal so
+    Plasma still shows its own file dialog."""
+    if os.environ.get('QT_QPA_PLATFORMTHEME') or 'KDE' not in os.environ.get('XDG_CURRENT_DESKTOP', ''):
+        return
+    d = os.path.join(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath), 'platformthemes')
+    names = ' '.join(os.listdir(d)).lower() if os.path.isdir(d) else ''
+    if 'kde' not in names and 'xdgdesktopportal' in names:
+        os.environ['QT_QPA_PLATFORMTHEME'] = 'xdgdesktopportal'
+
+
 def main():
     if '--pdf' in sys.argv:
         # canon-photo-print --pdf OUT QUEUE PAGESIZE LAYOUT(1|2|4|6|9) PHOTO... (for tests)
@@ -724,13 +744,19 @@ def main():
         n = write_pdf(out, photos, info['sizes'][page], page.endswith('.bl'), layout, True, 1)
         print(f'{n} sheet(s) -> {out}')
         return 0
+    use_desktop_file_dialog()
     app = QApplication(sys.argv)
     app.setApplicationName('Canon Photo Print')
     app.setDesktopFileName('canon-photo-print')
     w = PhotoPrint([a for a in sys.argv[1:] if not a.startswith('-')])
     w.resize(1180, 720)
     w.show()
-    return app.exec()
+    rc = app.exec()
+    # signal lambdas keep the window alive past the QApplication, which can
+    # crash at interpreter exit; destroy it while the application still exists
+    import shiboken6
+    shiboken6.delete(w)
+    return rc
 
 
 if __name__ == '__main__':

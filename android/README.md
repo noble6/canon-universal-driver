@@ -1,6 +1,6 @@
 # IVEC Print for Android
 
-Prints to Canon IVEC printers (PIXMA, MAXIFY, G series) connected over USB, from any app's Print menu. It's the same driver as the Linux one, ported to Kotlin, and it works without root. Tested on a G3010 with Android 16; reports from other models are welcome.
+Prints to Canon IVEC printers (PIXMA, MAXIFY, G series) over USB or Wi-Fi, from any app's Print menu. It's the same driver as the Linux one, ported to Kotlin, and it works without root. Tested on a G3010 with Android 16; reports from other models are welcome.
 
 ## What works
 
@@ -15,6 +15,10 @@ Prints to Canon IVEC printers (PIXMA, MAXIFY, G series) connected over USB, from
 1. Install `ivec-print-*.apk` from the [latest release](https://github.com/noble6/canon-universal-driver/releases/latest) and connect the printer (USB-C or OTG adapter on phones). Android asks whether to open IVEC Print for the device; allow it.
 2. Settings > Connected devices > Printing (or the button in the app): turn on **IVEC Print**.
 3. Print from any app and pick the Canon printer.
+
+### Wi-Fi
+
+Tap **Add a Wi-Fi printer** in the app and enter the printer's IP address (from its network settings printout or your router). The phone must be on the same network. New and not yet tested on real hardware, so reports are welcome. Cancelling drops the connection; it cannot reset the printer like over USB.
 
 If the printer isn't in the model list, the app uses a generic profile. You can pick another model under "Printer profile", the same as `canonctl setup --model` on Linux.
 

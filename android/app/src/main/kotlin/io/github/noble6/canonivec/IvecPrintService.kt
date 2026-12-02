@@ -17,7 +17,7 @@ import android.printservice.PrinterDiscoverySession
 import io.github.noble6.canonivec.core.Model
 import io.github.noble6.canonivec.core.PaperSize
 
-/** Puts USB-connected Canon IVEC printers in every app's print dialog. */
+/** Puts Canon IVEC printers in every app's print dialog. */
 class IvecPrintService : PrintService() {
     private val runners = HashMap<PrintJob, JobRunner>()
 
@@ -60,7 +60,7 @@ class IvecPrintService : PrintService() {
         override fun onStartPrinterStateTracking(printerId: PrinterId) {
             val d = Printers.find(this@IvecPrintService, printerId.localId) ?: return
             if (!Printers.hasPermission(this@IvecPrintService, d)) {
-                UsbPrinter.requestPermission(this@IvecPrintService, d)
+                (d as? UsbDev)?.let { UsbPrinter.requestPermission(this@IvecPrintService, it.device) }
             }
             Thread {
                 val info = info(printerId, d, withCaps = true)
@@ -78,7 +78,7 @@ class IvecPrintService : PrintService() {
         private fun update() {
             val ctx = this@IvecPrintService
             // print framework calls (ids, tracked printers) only work on the main thread
-            val devices = UsbPrinter.list(ctx).map { generatePrinterId(Printers.localId(it)) to it }
+            val devices = Printers.list(ctx).map { generatePrinterId(Printers.localId(it)) to it }
             val tracked = trackedPrinters.toSet()
             Thread {
                 val infos = devices.map { (id, d) -> info(id, d, withCaps = id in tracked) }
@@ -92,16 +92,17 @@ class IvecPrintService : PrintService() {
             }.start()
         }
 
-        private fun info(id: PrinterId, d: android.hardware.usb.UsbDevice, withCaps: Boolean): PrinterInfo {
+        private fun info(id: PrinterId, d: Dev, withCaps: Boolean): PrinterInfo {
             val ctx = this@IvecPrintService
             val allowed = Printers.hasPermission(ctx, d)
             val model = Printers.model(ctx, d)
+            val bad = allowed && Printers.unsupported(ctx, d)
             val b = PrinterInfo.Builder(id, Printers.displayName(ctx, d),
-                if (allowed) PrinterInfo.STATUS_IDLE else PrinterInfo.STATUS_UNAVAILABLE)
-                .setDescription(if (allowed) "USB" else "USB - open IVEC Print to allow access")
+                if (allowed && !bad) PrinterInfo.STATUS_IDLE else PrinterInfo.STATUS_UNAVAILABLE)
+                .setDescription(if (bad) "Not supported yet" else if (d is NetDev) "Wi-Fi ${d.host}" else if (allowed) "USB" else "USB - open IVEC Print to allow access")
                 .setInfoIntent(PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java),
                     PendingIntent.FLAG_IMMUTABLE))
-            if (withCaps && allowed) b.setCapabilities(capabilities(id, model))
+            if (withCaps && allowed && !bad) b.setCapabilities(capabilities(id, model))
             return b.build()
         }
     }

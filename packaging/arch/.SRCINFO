@@ -1,6 +1,6 @@
 pkgbase = canon-ivec-driver
 	pkgdesc = Open-source CUPS driver for Canon PIXMA/MAXIFY inkjets (G1010-G4010, G3020, GX, E, TS, TR, MG): printing, maintenance, paper-out alerts, guided 2-sided
-	pkgver = 1.9.1
+	pkgver = 1.9.2
 	pkgrel = 1
 	url = https://github.com/noble6/canon-universal-driver
 	install = canon-ivec-driver.install
@@ -27,7 +27,7 @@ pkgbase = canon-ivec-driver
 	optdepends = sane-airscan: network scanning (eSCL)
 	optdepends = simple-scan: scanning GUI
 	options = !debug
-	source = canon-ivec-driver-1.9.1.tar.gz::https://github.com/noble6/canon-universal-driver/archive/refs/tags/v1.9.1.tar.gz
+	source = canon-ivec-driver-1.9.2.tar.gz::https://github.com/noble6/canon-universal-driver/archive/refs/tags/v1.9.2.tar.gz
 	sha256sums = 65669a6a0211e6ddcb09afc94969af39ca0178d851c2c4f9b9835776436bfb6c
 
 pkgname = canon-ivec-driver

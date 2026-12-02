@@ -158,6 +158,16 @@ class ModelDatabase(val models: List<Model>) {
             return null
         }
 
+        /**
+         * Printers such as the G1000 and iP2700 take IVEC commands but only
+         * Canon's older BJRaster3 page data (BJRaster3 without NCCe in CMD):
+         * they accept our jobs and print nothing.
+         */
+        fun isBjRasterOnly(deviceId: String): Boolean {
+            val cmd = (field(deviceId, "CMD") ?: "").split(',').map { it.trim() }
+            return "BJRaster3" in cmd && "NCCe" !in cmd
+        }
+
         fun isV1Device(deviceId: String): Boolean {
             val cmd = field(deviceId, "CMD") ?: ""
             val soj = field(deviceId, "SOJ") ?: ""

@@ -9,7 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
@@ -25,6 +24,7 @@ import android.widget.TextView
 import android.widget.Toast
 import io.github.noble6.canonivec.core.Maintenance
 import io.github.noble6.canonivec.core.Model
+import io.github.noble6.canonivec.core.NetPrinter
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 
@@ -71,7 +71,7 @@ class MainActivity : Activity() {
     private fun refresh() {
         col.removeAllViews()
         col.addView(text("IVEC Print", 22f, true))
-        col.addView(text("Prints to Canon PIXMA, MAXIFY and G series inkjets connected over USB, from any app's " +
+        col.addView(text("Prints to Canon PIXMA, MAXIFY and G series inkjets over USB or Wi-Fi, from any app's " +
             "Print menu. Turn on \"IVEC Print\" under Printing in the system settings once, then pick your printer " +
             "in the print dialog. Paper type and quality are under More options."))
         col.addView(button("Open printing settings") {
@@ -79,22 +79,55 @@ class MainActivity : Activity() {
             catch (e: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
         })
 
-        val devices = UsbPrinter.list(this)
+        col.addView(button("Add a Wi-Fi printer") { addNetworkPrinter() })
+
+        val devices = Printers.list(this)
         if (devices.isEmpty()) {
             col.addView(text("No Canon printer found. Connect it with a USB cable (a USB-C or OTG adapter on " +
-                "phones) and switch it on.", bold = true))
+                "phones) and switch it on, or add it by its Wi-Fi address.", bold = true))
             return
         }
         for (d in devices) printerCard(d)
     }
 
-    private fun printerCard(d: UsbDevice) {
+    private fun addNetworkPrinter() {
+        val edit = android.widget.EditText(this).apply { hint = "192.168.1.20"; isSingleLine = true }
+        AlertDialog.Builder(this).setTitle("Printer's IP address")
+            .setMessage("Find it in the printer's network settings printout or in your router. The phone must be on the same network.")
+            .setView(edit)
+            .setPositiveButton("Add") { _, _ -> lookUp(edit.text.toString().trim()) }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun lookUp(host: String) {
+        if (host.isEmpty() || !host.matches(Regex("[A-Za-z0-9.-]+"))) {
+            Toast.makeText(this, "That is not an address", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "Asking $host...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val id = try { NetPrinter.queryDeviceId(host) } catch (e: Exception) { null }
+            val msg = when {
+                id == null -> "No printer answered at $host"
+                !id.contains("IVEC") -> "The printer at $host does not speak IVEC"
+                else -> { Printers.addNetwork(this, NetDev(host, id)); "Printer added" }
+            }
+            runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show(); if (!isFinishing) refresh() }
+        }.start()
+    }
+
+    private fun printerCard(d: Dev) {
         col.addView(text(Printers.displayName(this, d), 19f, true).apply { setPadding(0, pad, 0, 0) })
         if (!Printers.hasPermission(this, d)) {
             col.addView(text("IVEC Print needs permission to use this USB device."))
-            col.addView(button("Allow USB access") { UsbPrinter.requestPermission(this, d) })
+            col.addView(button("Allow USB access") { UsbPrinter.requestPermission(this, (d as UsbDev).device) })
             return
         }
+        if (d is NetDev) {
+            col.addView(text("Wi-Fi: ${d.host}"))
+            col.addView(button("Remove this printer") { Printers.removeNetwork(this, d); refresh() })
+        }
+        if (Printers.unsupported(this, d)) col.addView(text(Printers.UNSUPPORTED, bold = true))
         val model = Printers.model(this, d)
         val devId = Printers.deviceId(this, d) ?: ""
         val profile = when {
@@ -104,9 +137,11 @@ class MainActivity : Activity() {
             else -> model.model
         }
         col.addView(text("Profile: $profile"))
-        val status = text("Status: checking...")
-        col.addView(status)
-        checkStatus(d, status)
+        if (d is UsbDev) {
+            val status = text("Status: checking...")
+            col.addView(status)
+            checkStatus(d, status)
+        }
 
         defaults(model)
 
@@ -170,7 +205,7 @@ class MainActivity : Activity() {
             "in the print dialog.", 13f))
     }
 
-    private fun maintenance(d: UsbDevice, model: Model) {
+    private fun maintenance(d: Dev, model: Model) {
         col.addView(text("Maintenance", 17f, true).apply { setPadding(0, pad, 0, 0) })
         val groupNames = mapOf("all" to "All inks", "group1" to "Black", "group2" to "Color")
         val cleaningGroups = model.inkGroups("Cleaning", "regular").ifEmpty { listOf("all") }
@@ -214,7 +249,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun run(d: UsbDevice, model: Model, label: String, op: String, type: String, group: String?) {
+    private fun run(d: Dev, model: Model, label: String, op: String, type: String, group: String?) {
         Thread {
             val msg = try {
                 val bytes = ByteArrayOutputStream().also {
@@ -222,7 +257,7 @@ class MainActivity : Activity() {
                 }.toByteArray()
                 if (!Printers.usbLock.tryLock()) throw Exception("The printer is busy with a job")
                 try {
-                    UsbPrinter.open(this, d).use { p ->
+                    d.open(this).use { p ->
                         p.ensureListening()
                         p.output { false }.write(bytes)
                     }
@@ -237,10 +272,10 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun checkStatus(d: UsbDevice, view: TextView) {
+    private fun checkStatus(d: Dev, view: TextView) {
         Thread {
             val msg = if (!Printers.usbLock.tryLock()) "Printing" else try {
-                UsbPrinter.open(this, d).use { p ->
+                d.open(this).use { p ->
                     p.ensureListening()
                     p.lastStatus?.message ?: "Ready (no status channel)"
                 }

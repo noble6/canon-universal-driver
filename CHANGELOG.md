@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9.2
+
+- `canonctl setup socket://IP` sets up the open driver over Wi-Fi / LAN (raw port 9100) with the model's own profile; `canonctl status` reads ink levels over IPP on such queues. Reported working on a G650 (#5).
+- IVEC Print (Android): **Wi-Fi printers**, added by their IP address. New, not yet tested on real hardware.
+- Printers that only take Canon's older BJRaster3 page format (G1000, iP2700 series) are now reported as not supported yet by `canonctl` and IVEC Print, instead of jobs completing without printing (#3, #4).
+- G600 series is found by its device ID (#5).
+- Canon Photo Print: large photos load faster, no crash on closing with Python 3.14, and the KDE file dialog with PySide6 from pip (#5).
+
 ## 1.9.1
 
 - Manual 2-sided printing: the picture and the instructions now say to put the stack back BOTTOM edge first. They said TOP edge first, which printed the backs upside down. The print output is unchanged.

@@ -22,14 +22,15 @@ Setup
                             create a print queue (USB: open IVEC driver,
                             network: driverless IPP); picks the first printer
                             found when URI is omitted; --model forces a profile
-                            (e.g. --model "G3000 series", see "models")
+                            (e.g. --model "G3000 series", see "models");
+                            socket://IP uses the open driver over Wi-Fi / LAN
   models [PATTERN]          list supported models
   doctor                    check the installation and common problems
   scan                      check/set up scanning (SANE)
   report                    status messages the printer sent during recent jobs
                             (run with sudo; useful for bug reports)
 
-Maintenance (queue defaults to the default printer; USB/IVEC queues only)
+Maintenance (queue defaults to the default printer; IVEC queues only)
   nozzle [Q]                    print a nozzle check pattern
   clean [Q] [all|black|color]   regular print head cleaning
   deep-clean [Q] [all|black]    deep cleaning (uses more ink)
@@ -69,6 +70,42 @@ is_v1_device() {
     [[ $cmd == *IVECPLI* || $soj != *CHMP* ]]
 }
 
+# Printers such as the G1000 and iP2700 take IVEC commands but only Canon's
+# older BJRaster3 page data: their CMD lists BJRaster3 without NCCe, which
+# every profiled model has.  They accept our jobs and print nothing.
+# (Over the network CMD is shortened to "IVEC"; that says nothing.)
+is_bjraster_only() {
+    local cmd
+    cmd=,$(sed -n 's/.*CMD:\([^;]*\);.*/\1/p' <<<"$1"),
+    [[ $cmd == *,BJRaster3,* && $cmd != *,NCCe,* ]]
+}
+
+# host part of socket://HOST[:PORT][/...]
+socket_host() { sed 's|^socket://||; s|[/?].*$||; s|:[0-9]*$||' <<<"$1"; }
+
+# Device ID of a network printer, asked over IPP.
+net_device_id() {
+    python3 - "$1" <<'PY' 2>/dev/null
+import http.client, struct, sys
+def attr(tag, name, val):
+    return bytes([tag]) + struct.pack('>H', len(name)) + name + struct.pack('>H', len(val)) + val
+host = sys.argv[1]
+body = (struct.pack('>HHI', 0x0101, 0x000b, 1) + b'\x01' +
+        attr(0x47, b'attributes-charset', b'utf-8') +
+        attr(0x48, b'attributes-natural-language', b'en') +
+        attr(0x45, b'printer-uri', f'ipp://{host}/ipp/print'.encode()) +
+        attr(0x44, b'requested-attributes', b'printer-device-id') + b'\x03')
+c = http.client.HTTPConnection(host, 631, timeout=8)
+c.request('POST', '/ipp/print', body, {'Content-Type': 'application/ipp'})
+d = c.getresponse().read()
+i = d.find(b'printer-device-id')
+if i >= 0:
+    i += len(b'printer-device-id')
+    n = struct.unpack('>H', d[i:i + 2])[0]
+    print(d[i + 2:i + 2 + n].decode('latin-1').replace('\n', ' '))
+PY
+}
+
 generic_ppd() {
     if is_v1_device "$1"; then echo "$PPDDIR/Canon-IVEC_Generic_older_models-ivec.ppd"
     else echo "$PPDDIR/Canon-IVEC_Generic-ivec.ppd"; fi
@@ -100,10 +137,15 @@ cmd_detect() {
         printf '  %s\n    model: %s\n' "$uri" "${mdl:-unknown}"
         case $uri in
             usb:*|canonivec:*) if [ -n "$ppd" ]; then echo "    driver: IVEC open driver ($(basename "$ppd"))"
+                   elif is_bjraster_only "$id"; then
+                       echo "    driver: not supported yet (takes only Canon's older BJRaster3 format) - try gutenprint"
                    elif [[ $id == *IVEC* ]]; then
                        echo "    driver: IVEC open driver, generic profile ($(basename "$(generic_ppd "$id")"))"
                        echo "    please report this model so it can get its own profile"
                    else echo "    driver: not an IVEC printer - try gutenprint"; fi
+                   [ -n "$id" ] && echo "    device ID: $id" ;;
+            socket:*) if [ -n "$ppd" ]; then echo "    driver: IVEC open driver ($(basename "$ppd")), with: canonctl setup $uri"
+                      else echo "    driver: not known for port 9100; use the printer's IPP entry"; fi
                    [ -n "$id" ] && echo "    device ID: $id" ;;
             *)     echo "    driver: driverless IPP (built into the printer)" ;;
         esac
@@ -138,12 +180,13 @@ cmd_setup() {
         id=${line#*$'\t'}
     else
         id=$(devices | awk -F'\t' -v u="$uri" '$1 == u { print $2 }' | head -1)
+        if [ -z "$id" ] && [[ $uri == socket:* ]]; then id=$(net_device_id "$(socket_host "$uri")"); fi
     fi
     mdl=$(mdl_of "$id")
-    [ -n "$name" ] || name=$(queue_name "${mdl:-Printer}")
+    [ -n "$name" ] || name=$(queue_name "${mdl:-${force:-Printer}}")
 
     case $uri in
-        usb:*|canonivec:*)
+        usb:*|canonivec:*|socket:*)
             if [ -n "$force" ]; then
                 ppd=$(ppd_for_mdl "$force")
                 [ -n "$ppd" ] || ppd=$(grep -l -i -F "$force" "$PPDDIR"/*.ppd 2>/dev/null | head -1)
@@ -153,12 +196,16 @@ cmd_setup() {
                 ppd=$(ppd_for_mdl "$mdl")
             fi
             if [ -z "$ppd" ]; then
+                [ -n "$id" ] || die "could not ask the printer for its model; pass --model (see: canonctl models)"
+                ! is_bjraster_only "$id" ||
+                    die "$mdl is not supported yet: it takes only Canon's older BJRaster3 page format, so jobs would complete without printing. Gutenprint may drive it."
                 [[ $id == *IVEC* ]] || die "$mdl does not speak IVEC; this driver cannot drive it"
                 ppd=$(generic_ppd "$id")
                 [ -f "$ppd" ] || die "generic PPD missing ($ppd)"
                 info "No exact profile for '$mdl', using $(basename "$ppd")"
                 info "Please report the model (with: canonctl detect) so it can get its own profile"
             fi
+            [ -n "$mdl" ] || mdl=$force
             info "Creating queue '$name' for $mdl on $uri"
             asroot lpadmin -p "$name" -E -v "$uri" -P "$ppd" -o printer-is-shared=false \
                 -D "Canon ${mdl:-printer}" || die "lpadmin failed"
@@ -273,6 +320,8 @@ cmd_status() {
     lpstat -l -p "$q" || return 1
     lpstat -W completed -o "$q" 2>/dev/null | tail -3
     uri=$(lpstat -v "$q" 2>/dev/null | sed 's/.*: //')
+    # a raw port 9100 queue: the printer still answers IPP
+    [[ $uri != socket:* ]] || uri="ipp://$(socket_host "$uri"):631/ipp/print"
     if [[ $uri == ipp* ]] && command -v ipptool >/dev/null; then
         ipptool -tv "$uri" get-printer-attributes.test 2>/dev/null |
             grep -E 'marker-(names|levels)|printer-state-reasons' | sed 's/^ */  /'

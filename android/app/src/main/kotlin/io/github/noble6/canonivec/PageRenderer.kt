@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import io.github.noble6.canonivec.core.IvecPrintJob
+import io.github.noble6.canonivec.core.JobCancelledException
 
 /**
  * Lays PDF pages out on the printer's print area and feeds them to the job
@@ -36,7 +37,7 @@ class PageRenderer(private val pdf: PdfRenderer, private val job: IvecPrintJob) 
             val m = layout(page.width.toFloat(), page.height.toFloat(), job.rotate(number))
             var bandTop = -1
             job.addPage { y, rgb ->
-                if (cancelled()) throw UsbPrinter.CancelledException()
+                if (cancelled()) throw JobCancelledException()
                 if (bandTop < 0 || y >= bandTop + band) {
                     bandTop = y
                     bitmap.eraseColor(Color.WHITE)

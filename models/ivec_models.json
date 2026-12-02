@@ -19253,7 +19253,7 @@
 "id":"canong600",
 "model":"G600 series",
 "nickname":"Canon G600 series",
-"device_id":"",
+"device_id":"MFG:Canon;CMD:IVEC;SOJ:CHMP,CHMPu,CLS;MDL:G600 series;CLS:PRINTER;DES:Canon G600 series;",
 "protocol":2,
 "datetime":true,
 "mono_only":false,

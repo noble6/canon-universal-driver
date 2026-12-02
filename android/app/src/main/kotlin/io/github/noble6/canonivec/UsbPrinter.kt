@@ -12,6 +12,8 @@ import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.hardware.usb.UsbRequest
 import io.github.noble6.canonivec.core.Ivec
+import io.github.noble6.canonivec.core.JobCancelledException
+import io.github.noble6.canonivec.core.PrinterLink
 import io.github.noble6.canonivec.core.PrinterStatus
 import io.github.noble6.canonivec.core.StatusFeed
 import java.io.IOException
@@ -30,13 +32,13 @@ class UsbPrinter private constructor(
     private val epOut: UsbEndpoint,
     private val epIn: UsbEndpoint?,
     private val usb: UsbManager,
-) : AutoCloseable {
+) : PrinterLink {
 
-    @Volatile var lastStatus: PrinterStatus? = null
+    @Volatile override var lastStatus: PrinterStatus? = null
         private set
     @Volatile var lastStatusAt = 0L
         private set
-    var onStatus: ((PrinterStatus) -> Unit)? = null
+    override var onStatus: ((PrinterStatus) -> Unit)? = null
 
     private val feed = StatusFeed()
     @Volatile private var reading = false
@@ -59,7 +61,7 @@ class UsbPrinter private constructor(
     }
 
     /** Read the status the printer sends back, in the background. */
-    fun startStatusReader() {
+    override fun startStatusReader() {
         if (epIn == null || reading) return
         reading = true
         reader = Thread({
@@ -95,7 +97,7 @@ class UsbPrinter private constructor(
      * A printer left discarding input by a cancelled job answers nothing;
      * make sure it is listening before a job.
      */
-    fun ensureListening() {
+    override fun ensureListening() {
         if (epIn == null) return
         val before = lastStatusAt
         requestStatus()
@@ -119,7 +121,7 @@ class UsbPrinter private constructor(
      * leaves it waiting; CancelJob ends the job but then the printer
      * discards input until the next reset.  So: reset, CancelJob, reset.
      */
-    fun cancelOnPrinter(service: String, jobId: String) {
+    override fun cancelOnPrinter(service: String, jobId: String) {
         softReset()
         val b = Ivec.cancelJob(service, jobId).toByteArray()
         conn.bulkTransfer(epOut, b, b.size, 5000)
@@ -135,7 +137,7 @@ class UsbPrinter private constructor(
      * exactly what was transferred and can wait as long as the printer
      * needs; [cancelled] is checked every second.
      */
-    fun output(cancelled: () -> Boolean): OutputStream = object : OutputStream() {
+    override fun output(cancelled: () -> Boolean): OutputStream = object : OutputStream() {
         private val chunk = 16384
         private val buf = ByteBuffer.allocateDirect(chunk)
 
@@ -145,7 +147,7 @@ class UsbPrinter private constructor(
             var o = off
             val end = off + len
             while (o < end) {
-                if (cancelled()) throw CancelledException()
+                if (cancelled()) throw JobCancelledException()
                 val n = minOf(chunk, end - o)
                 buf.clear()
                 buf.put(b, o, n)
@@ -184,7 +186,7 @@ class UsbPrinter private constructor(
                 if (cancelled()) {
                     req.cancel()
                     try { conn.requestWait(2000) } catch (e: TimeoutException) {}
-                    throw CancelledException()
+                    throw JobCancelledException()
                 }
             }
         }
@@ -196,8 +198,6 @@ class UsbPrinter private constructor(
         conn.releaseInterface(iface)
         conn.close()
     }
-
-    class CancelledException : IOException("cancelled")
 
     companion object {
         const val CANON_VID = 0x04a9

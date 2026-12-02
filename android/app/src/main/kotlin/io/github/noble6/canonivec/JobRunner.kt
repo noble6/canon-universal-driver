@@ -10,9 +10,11 @@ import android.printservice.PrintJob
 import android.util.Log
 import io.github.noble6.canonivec.core.Duplex
 import io.github.noble6.canonivec.core.IvecPrintJob
+import io.github.noble6.canonivec.core.JobCancelledException
 import io.github.noble6.canonivec.core.JobSettings
 import io.github.noble6.canonivec.core.Model
 import io.github.noble6.canonivec.core.PaperSize
+import io.github.noble6.canonivec.core.PrinterLink
 import io.github.noble6.canonivec.core.PrinterStatus
 import io.github.noble6.canonivec.core.Quality
 import java.io.File
@@ -66,6 +68,7 @@ class JobRunner(
             data.close()
 
             val dev = localId?.let { Printers.find(service, it) } ?: throw IOException("Printer is not connected")
+            if (Printers.unsupported(service, dev)) throw IOException(Printers.UNSUPPORTED)
             val model = Printers.model(service, dev)
             val settings = settings(model)
             val ivec = IvecPrintJob(model, settings, "linux")
@@ -84,16 +87,16 @@ class JobRunner(
                     r.recycle()
                 }
             }
-            if (cancelled) throw UsbPrinter.CancelledException()
+            if (cancelled) throw JobCancelledException()
 
             Printers.usbLock.lock()
             try {
-                UsbPrinter.open(service, dev).use { p -> send(p, ivec) }
+                dev.open(service).use { p -> send(p, ivec) }
             } finally {
                 Printers.usbLock.unlock()
             }
             main.post { if (!job.isCancelled && !job.isCompleted) job.complete() }
-        } catch (e: UsbPrinter.CancelledException) {
+        } catch (e: JobCancelledException) {
             main.post { if (!job.isCancelled && !job.isCompleted) job.cancel() }
         } catch (e: Exception) {
             Log.e(TAG, "job failed", e)
@@ -105,9 +108,9 @@ class JobRunner(
         }
     }
 
-    private fun send(p: UsbPrinter, ivec: IvecPrintJob) {
+    private fun send(p: PrinterLink, ivec: IvecPrintJob) {
         p.onStatus = { st -> onStatus(st) }
-        Printers.rememberDeviceId(p.device, p.deviceId())
+        if (p is UsbPrinter) Printers.rememberDeviceId(p.device, p.deviceId())
         p.startStatusReader()
         p.ensureListening()
         val out = p.output { cancelled }
@@ -120,7 +123,7 @@ class JobRunner(
                 status("Printing the front sides")
                 waitIdle(p)
                 status("Waiting for you to turn the paper over")
-                if (!FlipNotifier.waitForFlip(service, key, info.label)) throw UsbPrinter.CancelledException()
+                if (!FlipNotifier.waitForFlip(service, key, info.label)) throw JobCancelledException()
                 p.ensureListening()
                 status("Printing the back sides")
                 ivec.writeBacks(out)
@@ -130,7 +133,7 @@ class JobRunner(
             status("Printing")
             ui { job.setProgress(0.8f) }
             waitIdle(p)
-        } catch (e: UsbPrinter.CancelledException) {
+        } catch (e: JobCancelledException) {
             status("Cancelling")
             p.cancelOnPrinter("print", jobId)
             throw e
@@ -138,11 +141,11 @@ class JobRunner(
     }
 
     /** Follow the printer until it is idle again, so paper-out and jams reach the user. */
-    private fun waitIdle(p: UsbPrinter) {
+    private fun waitIdle(p: PrinterLink) {
         val start = System.currentTimeMillis()
         var idleSince = 0L
         while (System.currentTimeMillis() - start < 60 * 60 * 1000L) {
-            if (cancelled) throw UsbPrinter.CancelledException()
+            if (cancelled) throw JobCancelledException()
             val st = p.lastStatus
             if (st == null) {
                 // no status channel: nothing to follow

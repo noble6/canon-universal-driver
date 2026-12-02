@@ -54,9 +54,17 @@ Install it: `sudo pacman -S system-config-printer`. KDE's printer settings use i
 
 Some older models (for example the TS8000, TS5000, MG3600, G3000 and other printers whose profile uses BJL maintenance) only accept head cleaning and the nozzle check from a computer; Canon's own Linux driver offers nothing more for them either. `canonctl` says so instead of sending the command. Use the printer's own menu for the rest: on models with a screen, Setup > Maintenance.
 
+## Open driver over Wi-Fi or LAN
+
+`canonctl setup` uses driverless IPP for network printers. To use the open driver instead (all paper types, maintenance, manual 2-sided), give it the printer's address: `canonctl setup socket://192.168.1.20`. Cancelling a job over the network closes the connection; it cannot reset the printer like over USB.
+
+## "Not supported yet" (G1000, iP2700 and similar)
+
+Printers whose device ID lists `BJRaster3` but not `NCCe` take the job commands this driver sends, but seem to need Canon's older BJRaster3 page format, so jobs complete and nothing prints. Gutenprint may support them.
+
 ## Printer not in the supported list
 
-`canonctl setup` then uses a generic profile, picking the one for older or newer printers from the printer's device ID. If printing does nothing, try the profile of a sibling model, for example `canonctl setup --model "G3000 series"` for a G1000/G2000 series printer, and please report the result with the output of `canonctl detect` (it includes the device ID).
+`canonctl setup` then uses a generic profile, picking the one for older or newer printers from the printer's device ID. If printing does nothing, try the profile of a sibling model, for example `canonctl setup --model "G3000 series"`, and please report the result with the output of `canonctl detect` (it includes the device ID).
 
 ## Chrome shows only a few options
 
