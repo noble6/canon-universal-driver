@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.9.1
 
 - Manual 2-sided printing: the picture and the instructions now say to put the stack back BOTTOM edge first. They said TOP edge first, which printed the backs upside down. The print output is unchanged.
+- Builds from source on Ubuntu 26, where pkg-config cannot resolve `cups.pc` with only `libcups2-dev` installed.
 
 ## 1.9.0
 

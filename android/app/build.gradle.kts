@@ -10,8 +10,8 @@ android {
         applicationId = "io.github.noble6.canonivec"
         minSdk = 28
         targetSdk = 36
-        versionCode = 10900
-        versionName = "1.9.0"
+        versionCode = 10901
+        versionName = "1.9.1"
     }
 
     // release key from the environment (CI secrets, or a local keystore)
