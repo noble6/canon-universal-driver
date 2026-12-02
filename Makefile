@@ -1,8 +1,9 @@
 # Canon IVEC open driver
 CC       ?= gcc
 CFLAGS   ?= -O2 -g
-CFLAGS   += -Wall -Wextra -Wno-format-truncation $(shell pkg-config --cflags cups)
-LDLIBS   += $(shell pkg-config --libs cups)
+CFLAGS   += -Wall -Wextra -Wno-format-truncation $(shell pkg-config --cflags cups 2>/dev/null)
+# Ubuntu 26: cups.pc requires packages libcups2-dev does not pull in
+LDLIBS   += $(shell pkg-config --libs cups 2>/dev/null || echo -lcups)
 PYTHON   ?= python3
 
 PREFIX      ?= /usr
