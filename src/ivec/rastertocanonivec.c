@@ -395,11 +395,11 @@ static int wait_for_flip(const char *job_id, int tumble) {
     fflush(stdout);
     fprintf(stderr, "STATE: +media-needed-warning\n");
     /* Only two things matter for the reload: blank side facing the user,
-     * TOP edge in first.  The backs are rotated here as needed, so the
+     * BOTTOM edge in first.  The backs are rotated here as needed, so the
      * instruction is the same for long and short edge. */
     (void)tumble;
     fprintf(stderr, "WARNING: Job %s: front sides sent. When they have finished printing, put the stack back "
-                    "in the rear tray with the blank side facing you and the TOP edge going in first. "
+                    "in the rear tray with the blank side facing you and the BOTTOM edge going in first. "
                     "Then press Continue.\n", job_id);
     int rc = -1;
     for (int waited = 0; waited < 3600 && !canceled; waited++) {
@@ -512,8 +512,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "INFO: Processing page %d\n", npages);
         int rotate = m->rotate_back && h.Duplex && !h.Tumble && npages % 2 == 1;
         /* Manual 2-sided: with the stack reloaded blank side facing the user,
-         * TOP edge in first, long-edge backs must be turned 180 degrees and
-         * short-edge backs not (verified on a G3010).  CNManualBack=Turned
+         * BOTTOM edge in first, long-edge backs must be turned 180 degrees and
+         * short-edge backs not (long edge verified on a G3010).  CNManualBack=Turned
          * swaps this for printers whose paper path differs. */
         if (manual) rotate = npages % 2 == 0 && ((!tumble) != back_turned);
         int want_color = !(m->optimization && gray_req);

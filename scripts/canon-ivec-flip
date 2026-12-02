@@ -9,10 +9,10 @@
 Exit status: 0 Continue, 1 Cancel printing, 2 window closed,
 3 no GUI toolkit available (caller falls back to a notification).
 
-The pages come out top edge first, so the edge that goes into the rear
-tray first is printed as the top.  Whatever way the stack is turned, the
-only things that matter are: blank side facing the user, TOP edge in
-first.  The drawing tracks the TOP edge with a red stripe.
+The filter turns long-edge backs by 180 degrees, so the stack goes back
+with the blank side facing the user and the BOTTOM edge in first: turn it
+over like a book page and put it in.  The drawing tracks the BOTTOM edge
+with a red stripe.
 """
 import argparse
 import os
@@ -48,25 +48,25 @@ def svg(short_edge=False):
         f'<path d="M0,0 L10,5 L0,10 z" fill="{INK}"/></marker></defs>',
         # step 1
         f'<text x="160" y="38" text-anchor="middle" font-size="20" font-weight="700" fill="{INK}">1  Take the printed sheets</text>',
-        sheet(100, 70, 120, 165, '1'),
-        f'<text x="232" y="80" font-size="15" font-weight="700" fill="{RED}">TOP</text>',
+        sheet(100, 70, 120, 165, '1', 'bottom'),
+        f'<text x="228" y="235" font-size="15" font-weight="700" fill="{RED}">BOTTOM</text>',
         f'<text x="160" y="270" text-anchor="middle" font-size="15" fill="{MUTED}">Wait until all front sides</text>',
         f'<text x="160" y="290" text-anchor="middle" font-size="15" fill="{MUTED}">have come out. Keep the order.</text>',
         # step 2
-        f'<text x="480" y="38" text-anchor="middle" font-size="20" font-weight="700" fill="{INK}">2  Turn the stack over</text>',
-        sheet(385, 95, 95, 130, '1'),
-        sheet(520, 95, 95, 130, None, 'top', BLANK),
+        f'<text x="480" y="38" text-anchor="middle" font-size="20" font-weight="700" fill="{INK}">2  Turn over like a book page</text>',
+        sheet(385, 95, 95, 130, '1', 'bottom'),
+        sheet(520, 95, 95, 130, None, 'bottom', BLANK),
         f'<path d="M432,88 C440,48 560,48 568,88" fill="none" stroke="{INK}" stroke-width="3" marker-end="url(#a)"/>',
         f'<text x="480" y="270" text-anchor="middle" font-size="15" fill="{MUTED}">The blank side faces you.</text>',
-        f'<text x="480" y="290" text-anchor="middle" font-size="15" fill="{MUTED}">The red TOP edge stays marked.</text>',
-        # step 3: printer with rear tray, sheet going in TOP edge first
-        f'<text x="800" y="38" text-anchor="middle" font-size="20" font-weight="700" fill="{INK}">3  Red TOP edge down, in first</text>',
+        f'<text x="480" y="290" text-anchor="middle" font-size="15" fill="{MUTED}">The red BOTTOM edge stays down.</text>',
+        # step 3: printer with rear tray, sheet going in BOTTOM edge first
+        f'<text x="800" y="38" text-anchor="middle" font-size="20" font-weight="700" fill="{INK}">3  Red BOTTOM edge in first</text>',
         f'<path d="M730,170 L752,120 L848,120 L870,170 z" fill="#dadce0" stroke="{FRAME}" stroke-width="2"/>',
         f'<rect x="700" y="168" width="200" height="82" rx="10" fill="#3c4043"/>',
         f'<rect x="725" y="232" width="150" height="8" rx="3" fill="#202124"/>',
         f'<circle cx="880" cy="190" r="5" fill="#81c995"/>',
         sheet(758, 52, 84, 112, None, 'bottom', BLANK),
-        f'<text x="852" y="160" font-size="15" font-weight="700" fill="{RED}">TOP</text>',
+        f'<text x="850" y="160" font-size="15" font-weight="700" fill="{RED}">BOTTOM</text>',
         f'<path d="M735,58 L735,150" stroke="{INK}" stroke-width="4" marker-end="url(#a)"/>',
         f'<text x="800" y="275" text-anchor="middle" font-size="15" fill="{MUTED}">Blank side facing you, red edge</text>',
         f'<text x="800" y="295" text-anchor="middle" font-size="15" fill="{MUTED}">into the rear tray. Then press Continue.</text>',

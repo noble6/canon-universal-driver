@@ -44,7 +44,7 @@ The printer prints only a few millimetres past each paper edge, so the sheet mus
 
 ## 2-sided printing: backs upside down or in the wrong order
 
-On printers without a duplex unit the driver prints the fronts, then asks you to put the stack back with the **blank side facing you and the TOP edge going in first**, without reordering it. If the back sides still come out upside down on your model, set **Manual 2-sided back side** to **Turned** (print dialog options, or `lpoptions -p <queue> -o CNManualBack=Turned`) and please report your model in an issue.
+On printers without a duplex unit the driver prints the fronts, then asks you to put the stack back with the **blank side facing you and the BOTTOM edge going in first** (turn it over like a book page), without reordering it. If the back sides still come out upside down on your model, set **Manual 2-sided back side** to **Turned** (print dialog options, or `lpoptions -p <queue> -o CNManualBack=Turned`) and please report your model in an issue.
 
 ## KDE says "A printer support package ... system-config-printer"
 

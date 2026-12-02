@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Manual 2-sided printing: the picture and the instructions now say to put the stack back BOTTOM edge first. They said TOP edge first, which printed the backs upside down. The print output is unchanged.
+
 ## 1.9.0
 
 - **Android app (IVEC Print)**: prints to USB-connected printers from any app's Print menu, without root (#4). Same model profiles and generic fallback as on Linux; paper sizes including borderless, colour / grayscale, paper type and print quality (in the app and under More options in the print dialog), automatic 2-sided on printers with a duplex unit and guided manual 2-sided on the others, paper-out / jam / cover-open on the job, cancel, and maintenance (nozzle check, cleaning, deep cleaning, ink flush, roller and bottom plate cleaning, head alignment). The job format is a Kotlin port of the Linux filter, checked byte for byte against it. Tested on a G3010 with Android 16.
