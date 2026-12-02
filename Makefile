@@ -62,7 +62,9 @@ install: all
 	install -Dm755 scripts/canon-ivec-flip "$(DESTDIR)$(BINDIR)/canon-ivec-flip"
 	install -Dm755 scripts/canon-ivec-print "$(DESTDIR)$(BINDIR)/canon-ivec-print"
 	install -Dm755 scripts/canon-photo-print "$(DESTDIR)$(BINDIR)/canon-photo-print"
+	install -Dm755 scripts/canon-control-panel "$(DESTDIR)$(BINDIR)/canon-control-panel"
 	install -Dm644 data/canon-photo-print.desktop "$(DESTDIR)$(PREFIX)/share/applications/canon-photo-print.desktop"
+	install -Dm644 data/canon-control-panel.desktop "$(DESTDIR)$(PREFIX)/share/applications/canon-control-panel.desktop"
 	install -Dm644 data/canon-photo-print-menu.desktop "$(DESTDIR)$(PREFIX)/share/kio/servicemenus/canon-photo-print.desktop"
 	# right-click "Print" in Dolphin (KDE)
 	install -Dm644 data/canon-ivec-print.desktop "$(DESTDIR)$(PREFIX)/share/kio/servicemenus/canon-ivec-print.desktop"
@@ -79,6 +81,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/canonctl" "$(DESTDIR)$(BINDIR)/canon-ivec-notify" "$(DESTDIR)$(BINDIR)/canon-ivec-flip"
 	rm -f "$(DESTDIR)$(BINDIR)/canon-ivec-print" "$(DESTDIR)$(PREFIX)/share/kio/servicemenus/canon-ivec-print.desktop"
 	rm -f "$(DESTDIR)$(BINDIR)/canon-photo-print" "$(DESTDIR)$(PREFIX)/share/applications/canon-photo-print.desktop"
+	rm -f "$(DESTDIR)$(BINDIR)/canon-control-panel" "$(DESTDIR)$(PREFIX)/share/applications/canon-control-panel.desktop"
 	rm -f "$(DESTDIR)$(PREFIX)/share/kio/servicemenus/canon-photo-print.desktop"
 	rm -f "$(DESTDIR)$(SYSCONFDIR)/xdg/autostart/canon-ivec-notify.desktop"
 	rm -f "$(DESTDIR)$(UDEVDIR)/rules.d/71-canon-ivec.rules"
