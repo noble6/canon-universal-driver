@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.9.3
 
 - `canonctl setup --wifi` finds the printer on the network (home Wi-Fi, LAN or the printer's own Wireless Direct) and adds it as "Canon G3010 (Wi-Fi)", so print dialogs tell it apart from the USB queue. Wi-Fi printing and maintenance verified on a G3010.
+- IVEC Print (Android): **Find Wi-Fi printers** searches the network for you, and connections stay on Wi-Fi even when Android prefers mobile data (Wireless Direct has no internet). Verified on a G3010.
+- IVEC Print: manual 2-sided long-edge jobs with landscape pages now ask for the bottom edge first; the top of the app is no longer hidden under the title bar.
 
 ## 1.9.2
 

@@ -58,6 +58,10 @@ Some older models (for example the TS8000, TS5000, MG3600, G3000 and other print
 
 `canonctl setup` uses driverless IPP for network printers. To use the open driver instead (all paper types, maintenance, manual 2-sided), run `canonctl setup --wifi`, which finds the printer on your network or on its own Wireless Direct Wi-Fi, or give it the address: `canonctl setup socket://192.168.1.20`. Cancelling a job over the network closes the connection; it cannot reset the printer like over USB.
 
+## A new printer is missing in Chromium, Chrome or Brave
+
+Their Destination list may only show recently used printers. Choose **See more...** at the end of the list and pick the printer there. `lpstat -e` shows what CUPS offers to applications.
+
 ## "Not supported yet" (G1000, iP2700 and similar)
 
 Printers whose device ID lists `BJRaster3` but not `NCCe` take the job commands this driver sends, but seem to need Canon's older BJRaster3 page format, so jobs complete and nothing prints. Gutenprint may support them.

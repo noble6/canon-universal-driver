@@ -37,6 +37,8 @@ class JobRunner(
     @Volatile private var cancelled = false
     @Volatile private var blockedBy: String? = null
     private val key = job.id.toString()
+    /** Landscape pages read like a book when the stack goes back bottom edge first. */
+    private var landscape = false
 
     // read on the main thread before the worker starts
     private val info = job.info
@@ -77,6 +79,7 @@ class JobRunner(
 
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { pdf ->
+                    landscape = pdf.openPage(0).use { it.width > it.height }
                     val r = PageRenderer(pdf, ivec)
                     val sequence = pageSequence(pdf.pageCount, info.copies.coerceAtLeast(1), settings.duplex != Duplex.NONE)
                     sequence.forEachIndexed { i, page ->
@@ -123,7 +126,7 @@ class JobRunner(
                 status("Printing the front sides")
                 waitIdle(p)
                 status("Waiting for you to turn the paper over")
-                if (!FlipNotifier.waitForFlip(service, key, info.label)) throw JobCancelledException()
+                if (!FlipNotifier.waitForFlip(service, key, info.label, landscape && ivec.settings.duplex == Duplex.LONG_EDGE)) throw JobCancelledException()
                 p.ensureListening()
                 status("Printing the back sides")
                 ivec.writeBacks(out)

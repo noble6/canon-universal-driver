@@ -8,6 +8,9 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 class JobCancelledException : IOException("cancelled")
 
@@ -23,7 +26,12 @@ interface PrinterLink : AutoCloseable {
 }
 
 /** A printer on the network: the IVEC stream on raw port 9100 (JetDirect). */
-class NetPrinter(private val host: String, private val port: Int = 9100, private val drainMs: Long = 30000) : PrinterLink {
+class NetPrinter(
+    private val host: String,
+    private val port: Int = 9100,
+    private val drainMs: Long = 30000,
+    private val sockets: SocketFactory = SocketFactory.getDefault(),
+) : PrinterLink {
     @Volatile override var lastStatus: PrinterStatus? = null
         private set
     override var onStatus: ((PrinterStatus) -> Unit)? = null
@@ -34,11 +42,12 @@ class NetPrinter(private val host: String, private val port: Int = 9100, private
     /** Every printer job gets its own connection. */
     override fun ensureListening() {
         finish()
-        val s = Socket()
+        var s: Socket? = null
         try {
+            s = sockets.createSocket()
             s.connect(InetSocketAddress(host, port), 8000)
         } catch (e: IOException) {
-            s.close()
+            s?.close()
             throw IOException("cannot reach the printer at $host", e)
         }
         s.soTimeout = 1000
@@ -122,7 +131,7 @@ class NetPrinter(private val host: String, private val port: Int = 9100, private
 
     companion object {
         /** IEEE 1284 device ID over IPP, or null. */
-        fun queryDeviceId(host: String, port: Int = 631): String? {
+        fun queryDeviceId(host: String, port: Int = 631, sockets: SocketFactory = SocketFactory.getDefault()): String? {
             val ipp = ByteArrayOutputStream()
             DataOutputStream(ipp).apply {
                 fun attr(tag: Int, name: String, value: String) {
@@ -135,7 +144,7 @@ class NetPrinter(private val host: String, private val port: Int = 9100, private
                 attr(0x44, "requested-attributes", "printer-device-id")
                 writeByte(3)
             }
-            Socket().use { s ->
+            sockets.createSocket().use { s ->
                 s.connect(InetSocketAddress(host, port), 5000)
                 s.soTimeout = 8000
                 // HTTP/1.0 keeps the answer unchunked and ends it with the connection
@@ -154,6 +163,34 @@ class NetPrinter(private val host: String, private val port: Int = 9100, private
                 } catch (e: SocketTimeoutException) {}
                 return parseDeviceId(got.toByteArray())
             }
+        }
+
+        /**
+         * The IVEC printers among [hosts], as host to device ID: those with
+         * port 9100 open that answer the device ID request.
+         */
+        fun find(hosts: Collection<String>, port: Int = 9100, ippPort: Int = 631,
+                 sockets: SocketFactory = SocketFactory.getDefault()): Map<String, String> {
+            val found = java.util.concurrent.ConcurrentSkipListMap<String, String>()
+            val pool = Executors.newFixedThreadPool(48)
+            for (h in hosts) pool.execute {
+                try {
+                    sockets.createSocket().use { it.connect(InetSocketAddress(h, port), 2000) }
+                    val id = queryDeviceId(h, ippPort, sockets)
+                    if (id != null && id.contains("MFG:Canon") && id.contains("IVEC")) found[h] = id
+                } catch (e: IOException) {
+                    // nothing there
+                }
+            }
+            pool.shutdown()
+            pool.awaitTermination(60, TimeUnit.SECONDS)
+            return found
+        }
+
+        /** The other addresses on the /24 around [address]. */
+        fun neighbours(address: String): List<String> {
+            val net = address.substringBeforeLast('.')
+            return (1..254).map { "$net.$it" }.filter { it != address }
         }
 
         private fun parseDeviceId(b: ByteArray): String? {

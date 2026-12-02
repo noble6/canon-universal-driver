@@ -13,6 +13,7 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
@@ -30,6 +31,11 @@ import java.util.UUID
 
 /** Connected printers, USB access, profile choice and maintenance. */
 class MainActivity : Activity() {
+    private companion object {
+        // some ROMs let the user switch off network access per app, which looks like "not found"
+        const val HINT = "Check that the phone is on the printer's Wi-Fi and that IVEC Print has network access in its app info."
+    }
+
     private lateinit var col: LinearLayout
     private val pad get() = (16 * resources.displayMetrics.density).toInt()
 
@@ -40,7 +46,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
-        setContentView(ScrollView(this).apply { addView(col) })
+        setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(col) })
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
     }
@@ -79,15 +85,33 @@ class MainActivity : Activity() {
             catch (e: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
         })
 
-        col.addView(button("Add a Wi-Fi printer") { addNetworkPrinter() })
+        col.addView(button("Find Wi-Fi printers") { findNetworkPrinters() })
+        col.addView(button("Add a Wi-Fi printer by address") { addNetworkPrinter() })
 
         val devices = Printers.list(this)
         if (devices.isEmpty()) {
             col.addView(text("No Canon printer found. Connect it with a USB cable (a USB-C or OTG adapter on " +
-                "phones) and switch it on, or add it by its Wi-Fi address.", bold = true))
+                "phones) and switch it on, or find it on your Wi-Fi.", bold = true))
             return
         }
         for (d in devices) printerCard(d)
+    }
+
+    private fun findNetworkPrinters() {
+        Toast.makeText(this, "Searching the Wi-Fi network...", Toast.LENGTH_LONG).show()
+        Thread {
+            val found = try { Wifi.find(this) } catch (e: Exception) {
+                Log.w("IvecPrint", "Wi-Fi search failed", e)
+                emptyMap()
+            }
+            found?.forEach { (host, id) -> Printers.addNetwork(this, NetDev(host, id)) }
+            val msg = when {
+                found == null -> "Not connected to Wi-Fi"
+                found.isEmpty() -> "No Canon printer found. $HINT"
+                else -> "Added " + found.values.joinToString { io.github.noble6.canonivec.core.ModelDatabase.field(it, "MDL") ?: "printer" }
+            }
+            runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_LONG).show(); if (!isFinishing && !isDestroyed) refresh() }
+        }.start()
     }
 
     private fun addNetworkPrinter() {
@@ -106,9 +130,9 @@ class MainActivity : Activity() {
         }
         Toast.makeText(this, "Asking $host...", Toast.LENGTH_SHORT).show()
         Thread {
-            val id = try { NetPrinter.queryDeviceId(host) } catch (e: Exception) { null }
+            val id = try { NetPrinter.queryDeviceId(host, sockets = Wifi.sockets(this)) } catch (e: Exception) { null }
             val msg = when {
-                id == null -> "No printer answered at $host"
+                id == null -> "No printer answered at $host. $HINT"
                 !id.contains("IVEC") -> "The printer at $host does not speak IVEC"
                 else -> { Printers.addNetwork(this, NetDev(host, id)); "Printer added" }
             }

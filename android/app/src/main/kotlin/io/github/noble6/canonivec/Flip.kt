@@ -34,15 +34,22 @@ object FlipNotifier {
     const val EXTRA_GO = "go"
     private val waits = ConcurrentHashMap<String, Pair<CountDownLatch, BooleanArray>>()
 
-    const val INSTRUCTION = "When the front sides have finished printing, put the whole stack back in the " +
-        "rear tray with the blank side facing you and the TOP edge going in first. Then tap Continue."
+    const val EXTRA_BOTTOM = "bottom"
+
+    /** Landscape long-edge jobs go back the other way round, see [JobRunner]. */
+    fun edge(bottom: Boolean) =
+        if (bottom) "BOTTOM edge (the one that came out of the printer last, the right side of a landscape page)"
+        else "TOP edge"
+
+    fun instruction(bottom: Boolean) = "When the front sides have finished printing, put the whole stack back in the " +
+        "rear tray with the blank side facing you and the ${edge(bottom)} going in first. Then tap Continue."
 
     /** Blocks until the user continues (true) or cancels / an hour passes (false). */
-    fun waitForFlip(ctx: Context, key: String, title: String): Boolean {
+    fun waitForFlip(ctx: Context, key: String, title: String, bottom: Boolean): Boolean {
         val latch = CountDownLatch(1)
         val result = BooleanArray(1)
         waits[key] = latch to result
-        show(ctx, key, title)
+        show(ctx, key, title, bottom)
         val ok = latch.await(1, TimeUnit.HOURS) && result[0]
         waits.remove(key)
         nm(ctx).cancel(key.hashCode())
@@ -60,20 +67,20 @@ object FlipNotifier {
 
     private fun nm(ctx: Context) = ctx.getSystemService(NotificationManager::class.java)
 
-    private fun show(ctx: Context, key: String, title: String) {
+    private fun show(ctx: Context, key: String, title: String, bottom: Boolean) {
         val nm = nm(ctx)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "2-sided printing", NotificationManager.IMPORTANCE_HIGH))
         fun action(go: Boolean) = PendingIntent.getBroadcast(ctx, key.hashCode() * 2 + if (go) 1 else 0,
             Intent(ctx, FlipReceiver::class.java).putExtra(EXTRA_KEY, key).putExtra(EXTRA_GO, go),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val open = PendingIntent.getActivity(ctx, key.hashCode(),
-            Intent(ctx, FlipActivity::class.java).putExtra(EXTRA_KEY, key).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            Intent(ctx, FlipActivity::class.java).putExtra(EXTRA_KEY, key).putExtra(EXTRA_BOTTOM, bottom).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val n = Notification.Builder(ctx, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_print)
             .setContentTitle("Turn the paper over: $title")
-            .setContentText("Blank side facing you, TOP edge in first, then Continue")
-            .setStyle(Notification.BigTextStyle().bigText(INSTRUCTION))
+            .setContentText("Blank side facing you, ${if (bottom) "BOTTOM" else "TOP"} edge in first, then Continue")
+            .setStyle(Notification.BigTextStyle().bigText(instruction(bottom)))
             .setContentIntent(open)
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "Continue", action(true)).build())
@@ -94,13 +101,14 @@ class FlipActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val key = intent.getStringExtra(FlipNotifier.EXTRA_KEY)
+        val bottom = intent.getBooleanExtra(FlipNotifier.EXTRA_BOTTOM, false)
         val pad = (16 * resources.displayMetrics.density).toInt()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
         root.addView(TextView(this).apply {
-            text = FlipNotifier.INSTRUCTION
+            text = FlipNotifier.instruction(bottom)
             textSize = 18f
         })
-        root.addView(FlipDrawing(this), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(FlipDrawing(this, bottom), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         val buttons = LinearLayout(this).apply { gravity = Gravity.END }
         buttons.addView(Button(this).apply {
             text = "Cancel"
@@ -111,11 +119,12 @@ class FlipActivity : Activity() {
             setOnClickListener { key?.let { FlipNotifier.answer(this@FlipActivity, it, true) }; finish() }
         })
         root.addView(buttons)
-        setContentView(root)
+        // keep the padding: fitsSystemWindows on root would replace it
+        setContentView(android.widget.FrameLayout(this).apply { fitsSystemWindows = true; addView(root) })
     }
 
-    /** The printer's rear tray with the stack going in blank side out, TOP edge down. */
-    private class FlipDrawing(ctx: Context) : View(ctx) {
+    /** The printer's rear tray with the stack going in blank side out, the named edge down. */
+    private class FlipDrawing(ctx: Context, private val bottom: Boolean) : View(ctx) {
         private val p = Paint(Paint.ANTI_ALIAS_FLAG)
         private val dark = (ctx.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
@@ -141,8 +150,10 @@ class FlipActivity : Activity() {
             p.style = Paint.Style.FILL
             p.textAlign = Paint.Align.CENTER
             p.textSize = s * 0.55f
+            p.color = Color.DKGRAY      // on white paper in either theme
             c.drawText("blank side", cx, h * 0.4f, p)
-            c.drawText("TOP edge", cx, h * 0.66f, p)
+            c.drawText(if (bottom) "BOTTOM edge" else "TOP edge", cx, h * 0.66f, p)
+            p.color = fg
             // arrow: into the printer
             val path = Path().apply {
                 moveTo(cx + 3.2f * s, h * 0.3f); lineTo(cx + 3.2f * s, h * 0.6f)

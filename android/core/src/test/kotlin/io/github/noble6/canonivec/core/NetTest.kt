@@ -76,6 +76,27 @@ class NetTest {
         }
     }
 
+    @Test fun findsOnlyTheCanonPrinter() {
+        val id = "MFG:Canon;CMD:IVEC;SOJ:CHMP;MDL:G3010 series;"
+        ServerSocket(0).use { raw ->
+            ServerSocket(0).use { ipp ->
+                Thread {
+                    ipp.accept().use { s ->
+                        s.getInputStream().read(ByteArray(4096))
+                        val name = "printer-device-id".toByteArray()
+                        s.getOutputStream().write(name + byteArrayOf(0, id.length.toByte()) + id.toByteArray())
+                    }
+                }.start()
+                // 127.0.0.1 listens; the reserved address has nothing
+                assertEquals(mapOf("127.0.0.1" to id),
+                    NetPrinter.find(listOf("127.0.0.1", "192.0.2.1"), raw.localPort, ipp.localPort))
+            }
+        }
+        val n = NetPrinter.neighbours("192.168.114.2")
+        assertEquals(253, n.size)
+        assertTrue("192.168.114.1" in n && "192.168.114.2" !in n)
+    }
+
     @Test fun bjRasterOnlyPrinters() {
         assertTrue(ModelDatabase.isBjRasterOnly("MFG:Canon;CMD:BJL,BJRaster3,BSCCe,IVEC,IVECPLI;MDL:G1000 series;"))
         assertFalse(ModelDatabase.isBjRasterOnly("MFG:Canon;CMD:IVEC;SOJ:CHMP;MDL:G600 series;"))

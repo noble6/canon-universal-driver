@@ -18,7 +18,7 @@ Prints to Canon IVEC printers (PIXMA, MAXIFY, G series) over USB or Wi-Fi, from 
 
 ### Wi-Fi
 
-Tap **Add a Wi-Fi printer** in the app and enter the printer's IP address (from its network settings printout or your router). The phone must be on the same network. New and not yet tested on real hardware, so reports are welcome. Cancelling drops the connection; it cannot reset the printer like over USB.
+Tap **Find Wi-Fi printers** in the app. The phone must be on the same network as the printer, or on the printer's own Wireless Direct Wi-Fi. **Add a Wi-Fi printer by address** takes its IP address if the search does not find it. Tested on a G3010 over Wireless Direct. Some ROMs can switch off network access per app; if nothing is found, allow it for IVEC Print in its app info. Cancelling drops the connection; it cannot reset the printer like over USB.
 
 If the printer isn't in the model list, the app uses a generic profile. You can pick another model under "Printer profile", the same as `canonctl setup --model` on Linux.
 

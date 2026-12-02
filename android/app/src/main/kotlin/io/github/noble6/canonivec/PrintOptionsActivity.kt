@@ -89,7 +89,7 @@ class PrintOptionsActivity : Activity() {
                     "IVEC Print shows how to put the stack back and prints the back sides."
             })
         }
-        setContentView(ScrollView(this).apply { addView(col) })
+        setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(col) })
         publish()
     }
 

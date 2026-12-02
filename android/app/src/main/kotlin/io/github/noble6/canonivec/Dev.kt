@@ -24,5 +24,5 @@ class UsbDev(val device: UsbDevice) : Dev() {
 class NetDev(val host: String, val deviceId: String) : Dev() {
     override val localId get() = "net:$host"
     override val name get() = ModelDatabase.field(deviceId, "MDL").orEmpty()
-    override fun open(ctx: Context) = NetPrinter(host)
+    override fun open(ctx: Context) = NetPrinter(host, sockets = Wifi.sockets(ctx))
 }
