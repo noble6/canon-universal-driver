@@ -18,6 +18,7 @@ If you kept a Windows partition only because your Canon printer or its maintenan
 - **2-sided printing on printers without a duplex unit**: the front sides print, a window shows a picture of how to put the stack back, and Continue prints the backs (verified on a G3010).
 - **Print quality** Draft / Normal / High in every print dialog.
 - **Canon Photo Print**, a photo printing app like Canon's Photo Garden: borderless 4x6 / 5x7 / A4, several photos per sheet, photo paper and High quality set up for you, with a live preview.
+- **Canon Printer Control Panel**, a settings and maintenance window: default paper / media / quality options, ink and maintenance cartridge levels over IPP, nozzle check, cleaning, alignment, roller / platen cleaning and quick scanning.
 - **Right-click Print** in Dolphin (KDE) for PDFs, images, text and office documents, including 2-sided and grayscale.
 - **Android too:** the IVEC Print app adds USB and Wi-Fi printers to every app's Print menu on phones, tablets and Android desktops, with the same model profiles, 2-sided printing, quality settings and maintenance. No root needed. See [android/README.md](android/README.md).
 - **Works everywhere printing works:** LibreOffice, Firefox, Chrome, GTK and Qt apps, and the `lp` command line all see the printer and its options.
@@ -122,6 +123,8 @@ canonctl status
 ```
 
 The CUPS web interface (http://localhost:631) and desktop printer settings also offer *Clean Print Heads* and *Print Self-Test Page*.
+
+For a graphical window with default queue settings, IPP ink / maintenance cartridge bars and buttons for the maintenance commands supported by your model's PPD, open **Canon Printer Control Panel** (`canon-control-panel`; needs `pyside6`).
 
 ### Paper out and other alerts
 

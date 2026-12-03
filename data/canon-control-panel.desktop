@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Canon Printer Control Panel
+GenericName=Printer Settings & Maintenance
+Comment=Default settings, ink levels, nozzle check, head cleaning and scanning for Canon PIXMA / MAXIFY printers
+Exec=canon-control-panel
+Icon=printer
+Terminal=false
+Categories=Settings;HardwareSettings;Printing;Qt;
+Keywords=Canon;PIXMA;MAXIFY;Printer;Maintenance;Nozzle;Clean;Ink;
