@@ -18,6 +18,7 @@ If you kept a Windows partition only because your Canon printer or its maintenan
 - **2-sided printing on printers without a duplex unit**: the front sides print, a window shows a picture of how to put the stack back, and Continue prints the backs (verified on a G3010).
 - **Print quality** Draft / Normal / High in every print dialog.
 - **Canon Photo Print**, a photo printing app like Canon's Photo Garden: borderless 4x6 / 5x7 / A4, several photos per sheet, photo paper and High quality set up for you, with a live preview.
+- **Canon Printer Control Panel**, a settings and maintenance window: default paper / media / quality options, ink and maintenance cartridge levels over IPP, nozzle check, cleaning, alignment, roller / platen cleaning and quick scanning.
 - **Optional print preview** before a job reaches the printer (*Preview Before Printing*): inspect the rendered pages, change paper size, media type, quality, copies or grayscale on the fly, and adjust brightness, shadows and contrast with a pinned tone curve.
 - **Right-click Print** in Dolphin (KDE) for PDFs, images, text and office documents, including 2-sided and grayscale.
 - **Android too:** the IVEC Print app adds USB and Wi-Fi printers to every app's Print menu on phones, tablets and Android desktops, with the same model profiles, 2-sided printing, quality settings and maintenance. No root needed. See [android/README.md](android/README.md).
@@ -50,6 +51,17 @@ Download `canon-ivec-driver_*_amd64.deb` from the [latest release](https://githu
 
 ```bash
 sudo apt install ./canon-ivec-driver_*_amd64.deb
+canonctl setup
+```
+
+### Fedora, Aurora / Bazzite / Bluefin (rpm-ostree)
+
+Download `canon-ivec-driver-*.x86_64.rpm` from the [latest release](https://github.com/noble6/canon-universal-driver/releases/latest), then:
+
+```bash
+sudo dnf install ./canon-ivec-driver-*.x86_64.rpm          # Fedora Workstation / KDE
+# or on Fedora Atomic (Aurora, Bazzite, Bluefin, Silverblue, Kinoite):
+sudo rpm-ostree install ./canon-ivec-driver-*.x86_64.rpm   # then reboot
 canonctl setup
 ```
 

@@ -4,6 +4,7 @@ name: Release packages
 #   - Arch Linux: the package plus a pacman repository database, so users can
 #     add  Server = https://github.com/noble6/canon-universal-driver/releases/latest/download
 #   - Debian / Ubuntu: a .deb
+#   - Fedora / rpm-ostree (Aurora, Bazzite, Bluefin) / openSUSE: an .rpm
 on:
   release:
     types: [published]
@@ -103,6 +104,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" canon-ivec-driver_*_amd64.deb --clobber -R "$GITHUB_REPOSITORY"
+
+  fedora:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:latest
+    steps:
+      - name: Dependencies
+        run: dnf install -y gcc make pkgconf-pkg-config cups-devel libusb1-devel python3 rpm-build git gh
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build .rpm
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ver=${TAG#v}
+          make
+          mkdir -p out/rpms
+          rpmbuild -bb \
+            --define "pkgver $ver" \
+            --define "_sourcedir $GITHUB_WORKSPACE" \
+            --define "_rpmdir $GITHUB_WORKSPACE/out/rpms" \
+            --define "_builddir /tmp/rpmbuild-build" \
+            --define "_buildrootdir /tmp/rpmbuild-root" \
+            packaging/rpm/canon-ivec-driver.spec
+          ls -lh out/rpms/x86_64/
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" out/rpms/x86_64/canon-ivec-driver-*.x86_64.rpm --clobber -R "$GITHUB_REPOSITORY"
 
   android:
     runs-on: ubuntu-latest
