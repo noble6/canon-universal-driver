@@ -125,6 +125,8 @@ canonctl status
 
 The CUPS web interface (http://localhost:631) and desktop printer settings also offer *Clean Print Heads* and *Print Self-Test Page*.
 
+For a graphical window with default queue settings, IPP ink / maintenance cartridge bars and buttons for the maintenance commands supported by your model's PPD, open **Canon Printer Control Panel** (`canon-control-panel`; needs `pyside6`).
+
 ### Paper out and other alerts
 
 When the printer stops for paper, a jam or an open cover, a notification shows what happened and Canon's support code (1000 = out of paper). The fix is the same as on Windows: load paper, then press the printer's **Black** or **Color** button, and printing continues where it stopped. The printer does not continue by itself after paper is loaded.

@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Canon Printer Control Panel: default queue settings, IPP ink levels,
+maintenance operations (nozzle check, cleaning, alignment, roller/platen
+cleaning, ink flush) and quick scanning.
+"""
+import datetime
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.parse
+import urllib.request
+
+if 'QT_QPA_PLATFORMTHEME' not in os.environ and os.environ.get('QT_QPA_PLATFORM') != 'offscreen':
+    os.environ['QT_QPA_PLATFORMTHEME'] = 'xdgdesktopportal'
+
+try:
+    from PySide6.QtCore import QObject, Qt, Signal
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import (
+        QApplication, QBoxLayout, QCheckBox, QComboBox, QFormLayout, QFrame,
+        QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+        QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+    )
+except ImportError:
+    sys.exit('canon-control-panel needs PySide6 (Arch: sudo pacman -S pyside6, Debian: python3-pyside6.qtwidgets)')
+
+CUPS_ENV = dict(os.environ, LC_ALL='C', LANG='C', LANGUAGE='C')
+
+OPTION_KEYS = [
+    ('PageSize', 'Page Size'),
+    ('MediaType', 'Media / Paper Type'),
+    ('cupsPrintQuality', 'Print Quality'),
+    ('ColorModel', 'Color Mode'),
+    ('Duplex', '2-Sided Printing (Manual)'),
+    ('CNManualBack', 'Manual 2-Sided Back Side'),
+    ('CNPrintPreview', 'Preview Before Printing'),
+]
+
+PRIMARY_SIZE_ORDER = [
+    'A4', 'A4.bl', '4x6', '4x6.bl', '5x7in', '5x7in.bl', 'A5', 'a6', 'A6',
+    '8x10', '8x10.bl', 'square127', 'square127.bl', 'square89', 'square89.bl',
+]
+METRIC_SIZE_LABELS = {
+    '4x6': '4"x6" (10×15 cm)',
+    '4x6.bl': '4"x6" (10×15 cm, borderless)',
+    '5x7in': '5"x7" (13×18 cm)',
+    '5x7in.bl': '5"x7" (13×18 cm, borderless)',
+    '8x10': '8"x10" (20×25 cm)',
+    '8x10.bl': '8"x10" (20×25 cm, borderless)',
+    'square127': 'Square 5"x5" (13×13 cm)',
+    'square127.bl': 'Square 5"x5" (13×13 cm, borderless)',
+    'square89': 'Square 3.5"x3.5" (9×9 cm)',
+    'square89.bl': 'Square 3.5"x3.5" (9×9 cm, borderless)',
+}
+
+
+def run_cmd(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, env=CUPS_ENV, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(cmd, 1, '', str(e))
+
+
+def get_printers():
+    out = run_cmd(['lpstat', '-e']).stdout.split()
+    d = run_cmd(['lpstat', '-d']).stdout
+    default = d.split(':', 1)[1].strip() if ':' in d else None
+    uris = {}
+    for line in run_cmd(['lpstat', '-v']).stdout.splitlines():
+        m = re.match(r'device for (\S+):\s+(\S+)', line)
+        if m:
+            uris[m.group(1)] = m.group(2)
+    return out, default, uris
+
+
+def get_ppd_info(queue):
+    """Parse human-readable choice labels and supported maintenance capabilities from CUPS PPD."""
+    labels = {}
+    caps = {'bjl': False, 'align': False, 'manual_duplex': False, 'ops': set()}
+    try:
+        if os.path.isfile(queue):
+            text = open(queue, encoding='latin-1').read()
+        else:
+            url = f'http://localhost:631/printers/{urllib.parse.quote(queue)}.ppd'
+            text = urllib.request.urlopen(url, timeout=4).read().decode('latin-1')
+    except OSError:
+        return labels, caps
+    for key, _ in OPTION_KEYS:
+        key_map = {}
+        for m in re.finditer(rf'^\*{key}\s+([^/:\s]+)/([^:]+):', text, re.M):
+            choice = m.group(1).strip()
+            lbl = m.group(2).strip().replace("'", '"')
+            key_map[choice] = lbl
+        labels[key] = key_map
+    if re.search(r'^\*cnivecMaintStyle:\s*"bjl"', text, re.M):
+        caps['bjl'] = True
+        caps['ops'].update(('Cleaning.regular', 'TestPrint.nozzle_check'))
+    else:
+        for m in re.finditer(r'^\*cnivecMaint\s+(\S+):', text, re.M):
+            caps['ops'].add(m.group(1))
+        if re.search(r'^\*cupsCommands:.*PrintAlignmentPage', text, re.M):
+            caps['align'] = True
+    if re.search(r'^\*cnivecManualDuplex:\s*"True"', text, re.M):
+        caps['manual_duplex'] = True
+    return labels, caps
+
+
+def get_lpoptions(queue):
+    """Parse current active defaults and available choices from `lpoptions -p Q -l`."""
+    ppd_labels, caps = get_ppd_info(queue)
+    opts = {}
+    res = run_cmd(['lpoptions', '-p', queue, '-l'])
+    for line in res.stdout.splitlines():
+        if ':' not in line or '/' not in line.split(':', 1)[0]:
+            continue
+        left, right = line.split(':', 1)
+        key = left.split('/', 1)[0].strip()
+        choices = []
+        current = None
+        for tok in right.strip().split():
+            if tok.startswith('*'):
+                val = tok[1:]
+                current = val
+            else:
+                val = tok
+            lbl = ppd_labels.get(key, {}).get(val, val)
+            choices.append((val, lbl))
+        opts[key] = {'current': current, 'choices': choices}
+    return opts, caps
+
+
+def fetch_queue_and_ipp_status(queue, uri):
+    """Runs in background worker thread: fetches queue status + IPP ink levels."""
+    st_lines = run_cmd(['lpstat', '-p', queue]).stdout.strip().splitlines()
+    state_line = st_lines[0] if st_lines else f'printer {queue}'
+    detail_line = st_lines[1].strip() if len(st_lines) > 1 else ''
+    jobs = [l for l in run_cmd(['lpstat', '-o', queue]).stdout.splitlines() if l.strip()]
+
+    host = None
+    ipp_tool_uri = None
+    if uri.startswith('ipp://') or uri.startswith('ipps://'):
+        ipp_tool_uri = uri
+        m = re.match(r'ipps?://([^:/]+)', uri)
+        if m:
+            host = m.group(1)
+    elif uri.startswith('socket://'):
+        host = uri[len('socket://'):].split(':')[0].split('/')[0]
+        if host:
+            ipp_tool_uri = f'ipp://{host}:631/ipp/print'
+
+    markers = []
+    reasons = 'none'
+    if ipp_tool_uri and shutil.which('ipptool'):
+        r = run_cmd(['ipptool', '-tv', ipp_tool_uri, 'get-printer-attributes.test'], timeout=5)
+        names, colors, types, levels, lows, highs = [], [], [], [], [], []
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if line.startswith('marker-names '):
+                names = [x.strip() for x in line.split('=', 1)[1].split(',')]
+            elif line.startswith('marker-colors '):
+                colors = [x.strip() for x in line.split('=', 1)[1].split(',')]
+            elif line.startswith('marker-types '):
+                types = [x.strip() for x in line.split('=', 1)[1].split(',')]
+            elif line.startswith('marker-low-levels '):
+                try:
+                    lows = [int(x.strip()) for x in line.split('=', 1)[1].split(',')]
+                except ValueError:
+                    lows = []
+            elif line.startswith('marker-high-levels '):
+                try:
+                    highs = [int(x.strip()) for x in line.split('=', 1)[1].split(',')]
+                except ValueError:
+                    highs = []
+            elif line.startswith('marker-levels '):
+                try:
+                    levels = [int(x.strip()) for x in line.split('=', 1)[1].split(',')]
+                except ValueError:
+                    levels = []
+            elif line.startswith('printer-state-reasons '):
+                reasons = line.split('=', 1)[1].strip()
+        for i, name in enumerate(names):
+            lvl = levels[i] if i < len(levels) else -1
+            col = colors[i] if i < len(colors) else '#4a90d9'
+            mtype = types[i] if i < len(types) else 'ink-cartridge'
+            low = lows[i] if i < len(lows) else (0 if 'waste' in mtype else 15)
+            high = highs[i] if i < len(highs) else (80 if 'waste' in mtype else 100)
+            markers.append({
+                'name': name, 'level': lvl, 'color': col, 'type': mtype,
+                'low': low, 'high': high
+            })
+
+    return {
+        'queue': queue,
+        'uri': uri,
+        'host': host,
+        'state_line': state_line,
+        'detail_line': detail_line,
+        'jobs': jobs,
+        'reasons': reasons,
+        'markers': markers,
+    }
+
+
+class StatusBridge(QObject):
+    status_ready = Signal(dict)
+    scan_done = Signal(bool, str)
+
+
+class ControlPanel(QMainWindow):
+    NARROW_BREAKPOINT = 860
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('Canon PIXMA Control Panel')
+        self.setWindowIcon(QIcon.fromTheme('printer'))
+        self.setMinimumSize(580, 460)
+        self.bridge = StatusBridge()
+        self.bridge.status_ready.connect(self.on_status_ready)
+        self.bridge.scan_done.connect(self.on_scan_done)
+        self.uris = {}
+        self.combos = {}
+        self._fetching = False
+
+        root = QWidget()
+        main_lay = QVBoxLayout(root)
+        main_lay.setContentsMargins(12, 12, 12, 12)
+        main_lay.setSpacing(10)
+
+        # ---- Top Printer Bar (2 compact rows so narrow screens never overflow) ----
+        top_box = QGroupBox('Printer Queue')
+        top_vbox = QVBoxLayout(top_box)
+        top_vbox.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        self.printer_cb = QComboBox()
+        self.printer_cb.setMinimumWidth(170)
+        self.state_lbl = QLabel('Loading queue status...')
+        self.state_lbl.setStyleSheet('font-weight: 600;')
+        self.state_lbl.setWordWrap(True)
+        self.uri_lbl = QLabel('')
+        self.uri_lbl.setStyleSheet('color: #888888;')
+
+        row1.addWidget(QLabel('Queue:'))
+        row1.addWidget(self.printer_cb)
+        row1.addSpacing(8)
+        row1.addWidget(self.state_lbl, 1)
+        row1.addWidget(self.uri_lbl)
+        top_vbox.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        refresh_btn = QPushButton('Refresh Status')
+        refresh_btn.clicked.connect(self.refresh_status)
+        resume_btn = QPushButton('Enable / Resume')
+        resume_btn.clicked.connect(self.enable_queue)
+        cancel_btn = QPushButton('Cancel Jobs')
+        cancel_btn.clicked.connect(self.cancel_jobs)
+        self.web_btn = QPushButton('Printer Web UI')
+        self.web_btn.clicked.connect(self.open_web_ui)
+        preview_exe = (shutil.which('canon-print-preview') or
+                       os.path.join(os.path.dirname(os.path.abspath(__file__)), 'canon-print-preview'))
+        preview_btn = QPushButton('Preview File...')
+        preview_btn.setToolTip('Open a PDF or image in Canon Print Preview')
+        preview_btn.clicked.connect(self.open_print_preview)
+        preview_btn.setVisible(os.access(preview_exe, os.X_OK))
+        photo_btn = QPushButton('Canon Photo Print')
+        photo_btn.clicked.connect(self.open_photo_print)
+
+        row2.addWidget(refresh_btn)
+        row2.addWidget(resume_btn)
+        row2.addWidget(cancel_btn)
+        row2.addWidget(self.web_btn)
+        row2.addStretch(1)
+        row2.addWidget(preview_btn)
+        row2.addWidget(photo_btn)
+        top_vbox.addLayout(row2)
+
+        main_lay.addWidget(top_box)
+
+        # ---- Scrollable Body (reflows between 2-column and 1-column) ----
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body_widget = QWidget()
+        self.body_lay = QBoxLayout(QBoxLayout.LeftToRight, body_widget)
+        self.body_lay.setContentsMargins(0, 0, 0, 0)
+        self.body_lay.setSpacing(12)
+
+        # Left column: Default Print Settings
+        settings_box = QGroupBox('Default Print Settings')
+        settings_lay = QVBoxLayout(settings_box)
+        settings_lay.setSpacing(8)
+
+        preset_lbl = QLabel('Quick Presets:')
+        preset_lbl.setStyleSheet('font-weight: 600;')
+        settings_lay.addWidget(preset_lbl)
+
+        preset_grid = QGridLayout()
+        preset_grid.setSpacing(6)
+        p_doc = QPushButton('A4 Document (Plain)')
+        p_doc.setToolTip('A4, Plain Paper, Normal quality, Color, 1-Sided')
+        p_doc.clicked.connect(lambda: self.apply_preset('A4', 'plain', 'Normal', 'RGB', 'None'))
+        p_dup = QPushButton('A4 2-Sided Document')
+        p_dup.setToolTip('A4, Plain Paper, Normal quality, Manual Long-Edge Duplex')
+        p_dup.clicked.connect(lambda: self.apply_preset('A4', 'plain', 'Normal', 'RGB', 'DuplexNoTumble'))
+        p_4x6 = QPushButton('4"x6" Borderless Photo')
+        p_4x6.setToolTip('4"x6" Borderless, Photo Paper Plus Glossy II, High quality')
+        p_4x6.clicked.connect(lambda: self.apply_preset('4x6.bl', 'glossygold', 'High', 'RGB', 'None'))
+        p_a4p = QPushButton('A4 Borderless Photo')
+        p_a4p.setToolTip('A4 Borderless, Photo Paper Plus Glossy II, High quality')
+        p_a4p.clicked.connect(lambda: self.apply_preset('A4.bl', 'glossygold', 'High', 'RGB', 'None'))
+        preset_grid.addWidget(p_doc, 0, 0)
+        preset_grid.addWidget(p_dup, 0, 1)
+        preset_grid.addWidget(p_4x6, 1, 0)
+        preset_grid.addWidget(p_a4p, 1, 1)
+        settings_lay.addLayout(preset_grid)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setFrameShadow(QFrame.Sunken)
+        settings_lay.addWidget(sep)
+
+        self.settings_form = QFormLayout()
+        self.settings_form.setVerticalSpacing(8)
+        for key, title in OPTION_KEYS:
+            cb = QComboBox()
+            cb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            cb.setMinimumContentsLength(18)
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.currentIndexChanged.connect(lambda _idx, c=cb: c.setToolTip(c.currentText()))
+            self.combos[key] = cb
+            self.settings_form.addRow(title + ':', cb)
+        settings_lay.addLayout(self.settings_form)
+
+        self.make_default_cb = QCheckBox('Set this queue as my default printer')
+        self.make_default_cb.setChecked(True)
+        settings_lay.addWidget(self.make_default_cb)
+
+        settings_lay.addStretch(1)
+
+        save_row = QHBoxLayout()
+        save_user_btn = QPushButton('Save as My Default')
+        save_user_btn.setMinimumHeight(34)
+        save_user_btn.setStyleSheet('font-weight: 600;')
+        save_user_btn.clicked.connect(lambda: self.save_defaults(system_wide=False))
+
+        save_sys_btn = QPushButton('Save System-Wide (Admin)...')
+        save_sys_btn.setMinimumHeight(34)
+        save_sys_btn.clicked.connect(lambda: self.save_defaults(system_wide=True))
+
+        save_row.addWidget(save_user_btn, 1)
+        save_row.addWidget(save_sys_btn, 1)
+        settings_lay.addLayout(save_row)
+
+        self.body_lay.addWidget(settings_box, 5)
+
+        # Right column: Ink Levels + Maintenance
+        right_widget = QWidget()
+        right_lay = QVBoxLayout(right_widget)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(10)
+
+        ink_box = QGroupBox('Live Ink Tank and Maintenance Cartridge Levels')
+        self.ink_lay = QGridLayout(ink_box)
+        self.ink_lay.setVerticalSpacing(6)
+        self.ink_lay.setHorizontalSpacing(10)
+        self.ink_placeholder = QLabel('Querying printer over IPP...')
+        self.ink_lay.addWidget(self.ink_placeholder, 0, 0, 1, 3)
+        right_lay.addWidget(ink_box)
+
+        maint_box = QGroupBox('Hardware Maintenance and Utilities')
+        maint_lay = QVBoxLayout(maint_box)
+        maint_grid = QGridLayout()
+        maint_grid.setSpacing(6)
+
+        btn_nozzle = QPushButton('Print Nozzle Check')
+        btn_nozzle.setToolTip('Prints the nozzle check pattern on plain A4 paper')
+        btn_nozzle.clicked.connect(lambda: self.run_maintenance(
+            'PrintSelfTestPage', 'Print Nozzle Check',
+            'Load a sheet of plain A4 paper in the rear tray, then press OK to print the nozzle check pattern.',
+            confirm=True
+        ))
+
+        btn_clean = QPushButton('Regular Head Cleaning')
+        btn_clean.setToolTip('Unclogs minor nozzle gaps across all ink colors')
+        btn_clean.clicked.connect(lambda: self.run_maintenance(
+            'Clean all', 'Regular Head Cleaning',
+            'Start regular print head cleaning for all ink groups?',
+            confirm=True
+        ))
+
+        btn_deep = QPushButton('Deep Head Cleaning...')
+        btn_deep.setToolTip('Stronger head cleaning when regular cleaning does not clear all nozzles')
+        btn_deep.clicked.connect(lambda: self.run_maintenance(
+            'com.canon.Cleaning deep all', 'Deep Head Cleaning',
+            'Deep cleaning uses more ink than regular cleaning. Run it only if nozzle check still shows gaps after regular cleaning.\n\nStart deep print head cleaning?',
+            confirm=True
+        ))
+
+        btn_align = QPushButton('Print Head Alignment...')
+        btn_align.setToolTip('Prints the print head alignment sheet on plain A4 paper')
+        btn_align.clicked.connect(lambda: self.run_maintenance(
+            'PrintAlignmentPage', 'Print Head Alignment',
+            'Load a sheet of plain A4 paper in the rear tray. When the alignment sheet finishes printing, place it on the scanner glass if prompted by the printer.\n\nPrint alignment sheet now?',
+            confirm=True
+        ))
+
+        btn_roller = QPushButton('Clean Feed Rollers')
+        btn_roller.setToolTip('Rotates and cleans the paper feed rollers')
+        btn_roller.clicked.connect(lambda: self.run_maintenance(
+            'com.canon.RollerCleaning roller', 'Paper Feed Roller Cleaning',
+            'Start paper feed roller cleaning?',
+            confirm=True
+        ))
+
+        btn_platen = QPushButton('Clean Bottom Plate...')
+        btn_platen.setToolTip('Wipes ink smudges off the internal bottom plate using a folded A4 sheet')
+        btn_platen.clicked.connect(lambda: self.run_maintenance(
+            'com.canon.RollerCleaning platen', 'Bottom Plate Cleaning',
+            'Fold one sheet of plain A4 paper in half widthwise, unfold it, and load it into the rear tray with the folded ridge facing up.\n\nStart bottom plate cleaning?',
+            confirm=True
+        ))
+
+        btn_flush = QPushButton('Ink Flush (System Clean)...')
+        btn_flush.setToolTip('Replaces all ink in the tubes; consumes a very large amount of ink and maintenance cartridge space')
+        btn_flush.clicked.connect(lambda: self.run_maintenance(
+            'com.canon.Cleaning choke all', 'Ink Flush / System Cleaning',
+            'WARNING: Ink Flush (System Cleaning) consumes a large amount of ink and fills a significant portion of the Maintenance Cartridge.\n\nOnly use this if ink is missing completely from the supply tubes.\n\nAre you sure you want to run Ink Flush?',
+            confirm=True, warning=True
+        ))
+
+        btn_cont = QPushButton('Continue 2-Sided Job')
+        btn_cont.setToolTip('After flipping the printed front sides into the rear tray, click to print the back sides')
+        btn_cont.clicked.connect(self.continue_duplex)
+
+        btn_test = QPushButton('Print CUPS Test Page')
+        btn_test.clicked.connect(self.print_test_page)
+
+        self.btn_scan = QPushButton('Quick Scan (300 DPI)')
+        self.btn_scan.setToolTip('Scans at 300 DPI to ~/Pictures/Scans and opens the PNG')
+        self.btn_scan.clicked.connect(self.quick_scan)
+
+        self.maint_btns = {
+            'nozzle': (btn_nozzle, 'TestPrint.nozzle_check'),
+            'clean': (btn_clean, 'Cleaning.regular'),
+            'deep': (btn_deep, 'Cleaning.deep'),
+            'align': (btn_align, 'ALIGN'),
+            'roller': (btn_roller, 'RollerCleaning.roller'),
+            'platen': (btn_platen, 'RollerCleaning.platen'),
+            'flush': (btn_flush, 'Cleaning.choke'),
+            'cont': (btn_cont, 'MANUAL_DUPLEX'),
+        }
+
+        maint_grid.addWidget(btn_nozzle, 0, 0)
+        maint_grid.addWidget(btn_clean, 0, 1)
+        maint_grid.addWidget(btn_deep, 1, 0)
+        maint_grid.addWidget(btn_align, 1, 1)
+        maint_grid.addWidget(btn_roller, 2, 0)
+        maint_grid.addWidget(btn_platen, 2, 1)
+        maint_grid.addWidget(btn_cont, 3, 0)
+        maint_grid.addWidget(btn_test, 3, 1)
+        maint_grid.addWidget(self.btn_scan, 4, 0)
+        maint_grid.addWidget(btn_flush, 4, 1)
+        maint_lay.addLayout(maint_grid)
+
+        right_lay.addWidget(maint_box)
+        right_lay.addStretch(1)
+        self.body_lay.addWidget(right_widget, 5)
+
+        scroll.setWidget(body_widget)
+        main_lay.addWidget(scroll, 1)
+
+        # ---- Bottom Status Banner ----
+        self.banner = QLabel('Ready.')
+        self.banner.setWordWrap(True)
+        self.banner.setStyleSheet('padding: 6px 10px; background: #2b2d31; color: #e8eaed; border-radius: 4px;')
+        main_lay.addWidget(self.banner)
+
+        self.setCentralWidget(root)
+
+        queues, default, self.uris = get_printers()
+        self.default_printer = default
+        for q in queues:
+            self.printer_cb.addItem(f'{q} (Default)' if q == default else q, q)
+        if default in queues:
+            self.printer_cb.setCurrentIndex(queues.index(default))
+        self.printer_cb.currentIndexChanged.connect(self.on_printer_changed)
+        self.on_printer_changed()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        want_dir = QBoxLayout.TopToBottom if self.width() < self.NARROW_BREAKPOINT else QBoxLayout.LeftToRight
+        if self.body_lay.direction() != want_dir:
+            self.body_lay.setDirection(want_dir)
+
+    def current_queue(self):
+        return self.printer_cb.currentData() or ''
+
+    def set_banner(self, text, error=False):
+        bg = '#5c1f1f' if error else '#2b2d31'
+        self.banner.setStyleSheet(f'padding: 6px 10px; background: {bg}; color: #e8eaed; border-radius: 4px;')
+        self.banner.setText(text)
+
+    def on_printer_changed(self):
+        q = self.current_queue()
+        if not q:
+            return
+        opts, caps = get_lpoptions(q)
+        for key, _ in OPTION_KEYS:
+            cb = self.combos[key]
+            cb.blockSignals(True)
+            cb.clear()
+            info = opts.get(key)
+            if not info or not info['choices']:
+                cb.setEnabled(False)
+                if key in ('Duplex', 'CNManualBack', 'CNPrintPreview'):
+                    self.settings_form.setRowVisible(cb, False)
+            else:
+                cb.setEnabled(True)
+                self.settings_form.setRowVisible(cb, True)
+                cur_idx = 0
+                choices = info['choices']
+                if key == 'PageSize':
+                    by_val = dict(choices)
+                    prim = [(k, by_val[k]) for k in PRIMARY_SIZE_ORDER if k in by_val]
+                    seen = {k for k, _ in prim}
+                    sec = [(k, l) for k, l in choices if k not in seen]
+                    for val, lbl in prim:
+                        disp = METRIC_SIZE_LABELS.get(val, re.sub(r'\s*\[.*\]', '', lbl).strip())
+                        cb.addItem(f'{disp}  [{val}]', val)
+                    if prim and sec:
+                        cb.insertSeparator(cb.count())
+                    for val, lbl in sec:
+                        disp = METRIC_SIZE_LABELS.get(val, re.sub(r'\s*\[.*\]', '', lbl).strip())
+                        cb.addItem(f'{disp}  [{val}]', val)
+                    cur_idx = max(0, cb.findData(info['current']))
+                else:
+                    for i, (val, lbl) in enumerate(choices):
+                        cb.addItem(f'{lbl}  [{val}]', val)
+                        if val == info['current']:
+                            cur_idx = i
+                cb.setCurrentIndex(cur_idx)
+                cb.setToolTip(cb.currentText())
+            cb.blockSignals(False)
+
+        # Enable only the maintenance operations supported by this printer model's PPD
+        ops = caps.get('ops', set())
+        for _, (btn, req) in self.maint_btns.items():
+            if not ops and not caps.get('bjl'):
+                btn.setEnabled(True)
+            elif req == 'ALIGN':
+                btn.setEnabled(bool(caps.get('align')))
+            elif req == 'MANUAL_DUPLEX':
+                btn.setEnabled(bool(caps.get('manual_duplex')))
+            else:
+                btn.setEnabled(req in ops)
+        self.refresh_status()
+
+    def refresh_status(self):
+        q = self.current_queue()
+        if not q or self._fetching:
+            return
+        self._fetching = True
+        uri = self.uris.get(q, '')
+        self.uri_lbl.setText(uri)
+
+        def worker():
+            data = fetch_queue_and_ipp_status(q, uri)
+            self.bridge.status_ready.emit(data)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_status_ready(self, data):
+        self._fetching = False
+        if data.get('queue') != self.current_queue():
+            return
+        state = data.get('state_line', '')
+        jobs = data.get('jobs', [])
+        reasons = data.get('reasons', 'none')
+        job_txt = f' | {len(jobs)} active job(s)' if jobs else ''
+        reason_txt = f' | Alert: {reasons}' if reasons and reasons != 'none' else ''
+        self.state_lbl.setText(f'{state}{job_txt}{reason_txt}')
+        self.web_btn.setEnabled(bool(data.get('host')))
+        self._current_host = data.get('host')
+
+        while self.ink_lay.count():
+            item = self.ink_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        markers = data.get('markers', [])
+        if not markers:
+            lbl = QLabel('No IPP ink level telemetry reported for this queue.')
+            self.ink_lay.addWidget(lbl, 0, 0, 1, 3)
+            return
+
+        for row, m in enumerate(markers):
+            name = m['name']
+            lvl = m['level']
+            col = m['color']
+            is_mc = name == 'MC' or 'waste' in m['type']
+            title = 'Maintenance Cartridge (MC)' if is_mc else name
+            name_lbl = QLabel(title)
+            name_lbl.setStyleSheet('font-weight: 600;')
+
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(max(0, min(100, lvl)))
+            bar.setTextVisible(False)
+            bar.setFixedHeight(14)
+            bar_color = '#3a3f47' if col.upper() == '#000000' else col
+            bar.setStyleSheet(
+                f'QProgressBar {{ border: 1px solid #555; border-radius: 4px; background: #1e1f22; }}'
+                f'QProgressBar::chunk {{ background-color: {bar_color}; border-radius: 3px; }}'
+            )
+
+            if lvl < 0:
+                pct_txt = 'Standby'
+                warn = False
+            elif is_mc:
+                # Per PWG 5100.9, waste-ink marker-levels count UP from 0% (empty) to 100% (full),
+                # with marker-high-levels (80% on G650) as the near-full warning threshold.
+                warn = lvl >= m.get('high', 80)
+                pct_txt = f'{lvl}% full' + (' (Nearly Full!)' if warn else f' ({100 - lvl}% free)')
+            else:
+                warn = lvl <= m.get('low', 15)
+                pct_txt = f'{lvl}%' + (' (Low!)' if warn else '')
+            pct_lbl = QLabel(pct_txt)
+            if warn:
+                pct_lbl.setStyleSheet('color: #f28b82; font-weight: 600;')
+
+            self.ink_lay.addWidget(name_lbl, row, 0)
+            self.ink_lay.addWidget(bar, row, 1)
+            self.ink_lay.addWidget(pct_lbl, row, 2)
+
+    def apply_preset(self, page, media, quality, color, duplex):
+        mapping = {
+            'PageSize': page,
+            'MediaType': media,
+            'cupsPrintQuality': quality,
+            'ColorModel': color,
+            'Duplex': duplex,
+        }
+        for key, val in mapping.items():
+            cb = self.combos.get(key)
+            if cb and cb.isEnabled():
+                idx = cb.findData(val)
+                if idx >= 0:
+                    cb.setCurrentIndex(idx)
+        self.set_banner(f'Selected preset: PageSize={page}, MediaType={media}, Quality={quality}, Duplex={duplex}. Click Save to apply.')
+
+    def save_defaults(self, system_wide=False):
+        q = self.current_queue()
+        if not q:
+            return
+        opt_args = []
+        chosen = {}
+        for key, _ in OPTION_KEYS:
+            cb = self.combos[key]
+            if cb.isEnabled() and cb.currentData():
+                val = cb.currentData()
+                chosen[key] = val
+                opt_args += ['-o', f'{key}={val}']
+
+        cmd = ['lpoptions', '-p', q] + opt_args
+        r = run_cmd(cmd)
+        if r.returncode != 0:
+            self.set_banner(f'Failed to save lpoptions: {r.stderr.strip()}', error=True)
+            return
+
+        if self.make_default_cb.isChecked():
+            run_cmd(['lpoptions', '-d', q])
+
+        if system_wide:
+            admin_cmd = ['pkexec', 'lpadmin', '-p', q] + opt_args
+            if self.make_default_cb.isChecked():
+                admin_cmd = ['pkexec', 'sh', '-c',
+                             ' '.join(['lpadmin', '-p', q] + opt_args + ['&&', 'lpadmin', '-d', q])]
+            r2 = run_cmd(admin_cmd, timeout=60)
+            if r2.returncode != 0:
+                self.set_banner(f'Saved user defaults, but system-wide lpadmin failed: {r2.stderr.strip()}', error=True)
+                return
+            self.set_banner(f'Saved system-wide and user defaults for {q}: ' +
+                            ', '.join(f'{k}={v}' for k, v in chosen.items()))
+        else:
+            self.set_banner(f'Saved user defaults for {q}: ' +
+                            ', '.join(f'{k}={v}' for k, v in chosen.items()))
+        self.on_printer_changed()
+
+    def run_maintenance(self, cups_cmd, title, prompt, confirm=True, warning=False):
+        q = self.current_queue()
+        if not q:
+            return
+        if confirm:
+            icon = QMessageBox.Warning if warning else QMessageBox.Question
+            box = QMessageBox(icon, title, prompt, QMessageBox.Ok | QMessageBox.Cancel, self)
+            if box.exec() != QMessageBox.Ok:
+                return
+        payload = f'#CUPS-COMMAND\n{cups_cmd}\n'
+        try:
+            r = subprocess.run(
+                ['lp', '-d', q, '-t', f'Maintenance: {title}', '-o', 'document-format=application/vnd.cups-command'],
+                input=payload, capture_output=True, text=True, env=CUPS_ENV, timeout=10
+            )
+            if r.returncode != 0:
+                raise RuntimeError(r.stderr.strip() or 'lp command failed')
+            self.set_banner(f'Sent "{title}" ({cups_cmd}) to {q}.')
+            QTimer.singleShot(1500, self.refresh_status)
+        except Exception as e:
+            self.set_banner(f'Maintenance command failed: {e}', error=True)
+            QMessageBox.critical(self, 'Maintenance Failed', str(e))
+
+    def continue_duplex(self):
+        r = run_cmd(['canonctl', 'continue'])
+        if r.returncode == 0:
+            self.set_banner(r.stdout.strip() or 'Continuing back sides of manual 2-sided print job.')
+        else:
+            self.set_banner(r.stderr.strip() or 'No manual 2-sided print job is currently waiting.', error=True)
+
+    def print_test_page(self):
+        q = self.current_queue()
+        r = run_cmd(['lp', '-d', q, '-t', 'CUPS Test Page', '/usr/share/cups/data/testprint'])
+        if r.returncode == 0:
+            self.set_banner(f'Sent CUPS test page to {q} ({r.stdout.strip()}).')
+            QTimer.singleShot(1500, self.refresh_status)
+        else:
+            self.set_banner(f'Failed to send test page: {r.stderr.strip()}', error=True)
+
+    def enable_queue(self):
+        q = self.current_queue()
+        r1 = run_cmd(['cupsenable', q])
+        r2 = run_cmd(['cupsaccept', q])
+        if r1.returncode != 0 or r2.returncode != 0:
+            run_cmd(['pkexec', 'sh', '-c', f'cupsenable {q} && cupsaccept {q}'], timeout=60)
+        self.set_banner(f'Enabled and resumed queue {q}.')
+        self.refresh_status()
+
+    def cancel_jobs(self):
+        q = self.current_queue()
+        r = run_cmd(['cancel', '-a', q])
+        if r.returncode == 0:
+            self.set_banner(f'Cancelled active jobs on {q}.')
+        else:
+            self.set_banner(f'Cancel jobs: {r.stderr.strip()}', error=True)
+        self.refresh_status()
+
+    def open_photo_print(self):
+        exe = (shutil.which('canon-photo-print') or
+               os.path.join(os.path.dirname(os.path.abspath(__file__)), 'canon-photo-print'))
+        subprocess.Popen([exe])
+
+    def open_print_preview(self):
+        exe = (shutil.which('canon-print-preview') or
+               os.path.join(os.path.dirname(os.path.abspath(__file__)), 'canon-print-preview'))
+        subprocess.Popen([exe, '--queue', self.current_queue()])
+
+    def open_web_ui(self):
+        host = getattr(self, '_current_host', None)
+        if host:
+            subprocess.Popen(['xdg-open', f'http://{host}/'])
+
+    def quick_scan(self):
+        scan_dir = os.path.expanduser('~/Pictures/Scans')
+        os.makedirs(scan_dir, exist_ok=True)
+        ts = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+        out_path = os.path.join(scan_dir, f'scan-{ts}.png')
+        self.btn_scan.setEnabled(False)
+        self.set_banner('Scanning at 300 DPI...')
+
+        def worker():
+            dev = None
+            r_list = run_cmd(['scanimage', '-L'], timeout=10)
+            for line in r_list.stdout.splitlines():
+                m = re.search(r"device `([^']+)'", line)
+                if m and any(k in line.lower() for k in ('canon', 'pixma', 'airscan', 'escl')):
+                    dev = m.group(1)
+                    break
+            cmd = ['scanimage'] + (['-d', dev] if dev else []) + [
+                '--format=png', '--resolution', '300', '-o', out_path
+            ]
+            r = run_cmd(cmd, timeout=90)
+            if r.returncode == 0 and os.path.isfile(out_path):
+                self.bridge.scan_done.emit(True, out_path)
+            else:
+                self.bridge.scan_done.emit(False, r.stderr.strip() or 'scanimage failed')
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_scan_done(self, ok, msg):
+        self.btn_scan.setEnabled(True)
+        if ok:
+            self.set_banner(f'Scan saved to {msg}')
+            subprocess.Popen(['xdg-open', msg])
+        else:
+            self.set_banner(f'Scan failed: {msg}', error=True)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName('Canon PIXMA Control Panel')
+    app.setDesktopFileName('canon-control-panel')
+    w = ControlPanel()
+    scroll = w.findChild(QScrollArea)
+    body_h = scroll.widget().sizeHint().height() if scroll and scroll.widget() else 520
+    want_h = max(730, body_h + 230)
+    want_w = 980
+    screen = app.primaryScreen()
+    if screen:
+        avail = screen.availableGeometry()
+        w.resize(min(want_w, max(640, avail.width() - 80)),
+                 min(want_h, max(520, avail.height() - 80)))
+    else:
+        w.resize(want_w, want_h)
+    w.show()
+    rc = app.exec()
+    import shiboken6
+    shiboken6.delete(w)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())
