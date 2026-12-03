@@ -699,7 +699,8 @@ class PhotoPrint(QMainWindow):
             pages = write_pdf(pdf, photos, size, size['name'].endswith('.bl'), self.layout_box.currentData(),
                               self.fill.currentData(), self.each.value(), self.adjustments(), self.geometry())
             cmd = ['lp', '-d', queue, '-t', f'Photos ({len(photos)})', '-n', str(self.copies.value()),
-                   '-o', f'PageSize={size["name"]}', '-o', 'ColorModel=RGB', '-o', 'print-color-mode=color']
+                   '-o', f'PageSize={size["name"]}', '-o', 'ColorModel=RGB', '-o', 'print-color-mode=color',
+                   '-o', 'CNSkipPreview=True']
             if self.media.currentData():
                 cmd += ['-o', f'MediaType={self.media.currentData()}']
             if self.quality.currentData() and self.quality.currentData() != 'Normal':

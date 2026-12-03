@@ -106,6 +106,25 @@ if CANON_IVEC_RUNDIR="$T/run" PPD="$g3010" "$ROOT/out/rastertocanonivec" 9 u t 1
    [ "$(grep -a -c '<ivec:operation>StartJob' "$T/dup.bin")" = 2 ] && grep -q 'media-needed' "$T/dup.log"; then
     echo "PASS manual 2-sided (fronts, pause, backs)"
 else echo "FAIL manual 2-sided"; fail=1; fi
+# print preview: writes PPM + JSON, applies approve-<job> overrides + tone curve, or aborts on cancel-<job>
+g600=$P/Canon-G600_series-ivec.ppd
+cupsfilter -p "$g600" -m application/vnd.cups-raster "$T/t.pdf" > "$T/one.ras" 2>/dev/null
+(for _ in $(seq 1 150); do [ -s "$T/run/preview-42.json" ] && break; sleep 0.1; done
+ printf 'monochrome=1\nmedia=glossygold\nquality=High\ncopies=2\nbrightness=25\nshadows=20\ncontrast=8\n' > "$T/run/approve-42") &
+if CANON_IVEC_RUNDIR="$T/run" PPD="$g600" "$ROOT/out/rastertocanonivec" 42 u "TestDoc" 1 "CNPrintPreview=True" "$T/one.ras" > "$T/pv.bin" 2> "$T/pv.log" &&
+   validate "$T/pv.bin" 4 && grep -q -a 'custom-media-type-canon-3' "$T/pv.bin" &&
+   grep -q -a '<ivec:printquality>best</ivec:printquality>' "$T/pv.bin" &&
+   grep -q -a '<ivec:printcolormode>monochrome</ivec:printcolormode>' "$T/pv.bin" &&
+   grep -q 'Applying print tone compensation (brightness=+25, shadows=+20, contrast=+8)' "$T/pv.log" &&
+   grep -q 'PAGE: 4 1' "$T/pv.log"; then
+    echo "PASS print preview (PPM generation, approve, live overrides, copies & tone curve)"
+else echo "FAIL print preview approve"; fail=1; fi
+(for _ in $(seq 1 150); do [ -s "$T/run/preview-43.json" ] && break; sleep 0.1; done
+ : > "$T/run/cancel-43") &
+if CANON_IVEC_RUNDIR="$T/run" PPD="$g600" "$ROOT/out/rastertocanonivec" 43 u "CancelDoc" 1 "CNPrintPreview=True" "$T/one.ras" > "$T/pvc.bin" 2> "$T/pvc.log" &&
+   [ ! -s "$T/pvc.bin" ] && grep -q 'cancelled in preview' "$T/pvc.log"; then
+    echo "PASS print preview (cancel aborts before sending to printer)"
+else echo "FAIL print preview cancel"; fail=1; fi
 cmdrun G3010 "$g3010" "Clean all" "<ivec:operation>Cleaning</ivec:operation>"
 cmdrun G3010 "$g3010" "PrintSelfTestPage" "nozzle_check"
 cmdrun G3010 "$g3010" "com.canon.Cleaning deep all" "<ivec:type>deep</ivec:type>"

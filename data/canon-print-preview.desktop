@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Canon Print Preview
+GenericName=Print Preview
+Comment=Preview and print PDF documents and images with the Canon IVEC driver
+Exec=canon-print-preview %f
+Icon=document-print-preview
+Terminal=false
+Categories=Utility;Printing;Qt;
+MimeType=application/pdf;image/jpeg;image/png;image/tiff;image/webp;
+Keywords=Canon;PIXMA;MAXIFY;Print;Preview;

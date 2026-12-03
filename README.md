@@ -18,7 +18,7 @@ If you kept a Windows partition only because your Canon printer or its maintenan
 - **2-sided printing on printers without a duplex unit**: the front sides print, a window shows a picture of how to put the stack back, and Continue prints the backs (verified on a G3010).
 - **Print quality** Draft / Normal / High in every print dialog.
 - **Canon Photo Print**, a photo printing app like Canon's Photo Garden: borderless 4x6 / 5x7 / A4, several photos per sheet, photo paper and High quality set up for you, with a live preview.
-- **Canon Printer Control Panel**, a settings and maintenance window: default paper / media / quality options, ink and maintenance cartridge levels over IPP, nozzle check, cleaning, alignment, roller / platen cleaning and quick scanning.
+- **Optional print preview** before a job reaches the printer (*Preview Before Printing*): inspect the rendered pages, change paper size, media type, quality, copies or grayscale on the fly, and adjust brightness, shadows and contrast with a pinned tone curve.
 - **Right-click Print** in Dolphin (KDE) for PDFs, images, text and office documents, including 2-sided and grayscale.
 - **Android too:** the IVEC Print app adds USB and Wi-Fi printers to every app's Print menu on phones, tablets and Android desktops, with the same model profiles, 2-sided printing, quality settings and maintenance. No root needed. See [android/README.md](android/README.md).
 - **Works everywhere printing works:** LibreOffice, Firefox, Chrome, GTK and Qt apps, and the `lp` command line all see the printer and its options.
@@ -89,6 +89,7 @@ Print from any application. Useful options:
 | Print quality | every print dialog ("Quality") | Draft, Normal, High (on models that support it) |
 | Media type | LibreOffice: Properties. Chrome: "Print using system dialog" | Plain paper, glossy photo papers, matte, envelopes, ... |
 | 2-sided | every print dialog | Long edge, Short edge. Models without a duplex unit (G3010 and other ink-tank models) get guided manual 2-sided printing: the front sides print, a window shows a picture of how to put the stack back (blank side facing you, BOTTOM edge in first), and **Continue** prints the backs (or run `canonctl continue`). |
+| Preview Before Printing | Advanced / Printer Properties (or set as queue default with `lpadmin -p Q -o CNPrintPreview-default=True`) | Off (default), On. Holds the rendered pages and opens **Canon Print Preview** (`pyside6`) so you can check the job, change paper size / media / quality / copies / grayscale, save presets, or adjust print brightness, shadows and contrast before sending data to the printer. |
 
 From the shell: `lp -o PageSize=4x6.bl -o MediaType=glossygold photo.jpg`, or list options with `lpoptions -l`.
 

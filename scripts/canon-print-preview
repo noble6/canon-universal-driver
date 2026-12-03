@@ -1,0 +1,920 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Canon Print Preview: inspect and adjust held CUPS print jobs before sending
+them to the printer, or preview and print a local PDF / image file.
+
+Modes:
+  1. Held CUPS job (launched by canon-ivec-notify when CNPrintPreview=True):
+       canon-print-preview --queue Q --job ID
+  2. Standalone file preview & print:
+       canon-print-preview [FILE]
+
+Exit status (in --job mode):
+  0 = Approved (writes /run/canon-ivec/approve-<job>)
+  1 = Cancelled (writes /run/canon-ivec/cancel-<job> and cancels CUPS job)
+  3 = PySide6 unavailable (tells canon-ivec-notify to fall back to a notification)
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+if 'QT_QPA_PLATFORMTHEME' not in os.environ and os.environ.get('QT_QPA_PLATFORM') != 'offscreen':
+    os.environ['QT_QPA_PLATFORMTHEME'] = 'xdgdesktopportal'
+
+try:
+    from PySide6.QtCore import QSize, Qt, QTimer
+    from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+    from PySide6.QtWidgets import (
+        QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
+        QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow,
+        QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QVBoxLayout, QWidget
+    )
+except ImportError:
+    if '--job' in sys.argv:
+        sys.exit(3)
+    sys.exit('canon-print-preview needs PySide6 (Arch: sudo pacman -S pyside6, Debian: python3-pyside6.qtwidgets)')
+
+RUNDIR = os.environ.get('CANON_IVEC_RUNDIR', '/run/canon-ivec')
+CUPS_ENV = dict(os.environ, LC_ALL='C', LANG='C', LANGUAGE='C')
+PRESETS_FILE = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'canon-ivec',
+                            'presets.json')
+
+DEFAULT_PRESETS = [
+    {'name': '4"x6" Borderless Photo', 'paper': '4x6', 'borderless': True, 'media': 'glossygold', 'quality': 'High', 'layout': 0, 'fill': 0},
+    {'name': '5"x7" Borderless Photo', 'paper': '5x7in', 'borderless': True, 'media': 'glossygold', 'quality': 'High', 'layout': 0, 'fill': 0},
+    {'name': 'A4 Borderless Photo', 'paper': 'A4', 'borderless': True, 'media': 'glossygold', 'quality': 'High', 'layout': 0, 'fill': 0},
+    {'name': 'A4 4-up Photo Sheet', 'paper': 'A4', 'borderless': False, 'media': 'glossygold', 'quality': 'High', 'layout': 2, 'fill': 0},
+    {'name': '5"x5" Square Borderless', 'paper': 'square127', 'borderless': True, 'media': 'glossygold', 'quality': 'High', 'layout': 0, 'fill': 0},
+    {'name': 'A4 Plain Document', 'paper': 'A4', 'borderless': False, 'media': 'plain', 'quality': 'Normal', 'layout': 0, 'fill': 1},
+]
+
+
+def load_presets():
+    try:
+        data = json.load(open(PRESETS_FILE))
+        if isinstance(data, list) and data:
+            return data
+    except (OSError, ValueError):
+        pass
+    return list(DEFAULT_PRESETS)
+
+
+def save_presets(presets):
+    os.makedirs(os.path.dirname(PRESETS_FILE), exist_ok=True)
+    json.dump(presets, open(PRESETS_FILE, 'w'), indent=1)
+
+
+METRIC_SIZE_LABELS = {
+    '4x6': '4"x6" (10×15 cm)',
+    '4x6.bl': '4"x6" (10×15 cm, borderless)',
+    '5x7in': '5"x7" (13×18 cm)',
+    '5x7in.bl': '5"x7" (13×18 cm, borderless)',
+    '8x10': '8"x10" (20×25 cm)',
+    '8x10.bl': '8"x10" (20×25 cm, borderless)',
+    'square127': 'Square 5"x5" (13×13 cm)',
+    'square127.bl': 'Square 5"x5" (13×13 cm, borderless)',
+    'square89': 'Square 3.5"x3.5" (9×9 cm)',
+    'square89.bl': 'Square 3.5"x3.5" (9×9 cm, borderless)',
+}
+PRIMARY_SIZE_ORDER = [
+    '4x6', '4x6.bl', '5x7in', '5x7in.bl', 'A4', 'A4.bl', 'A5', 'a6', 'A6',
+    '8x10', '8x10.bl', 'square127', 'square127.bl', 'square89', 'square89.bl',
+]
+
+
+def clean_size_label(val, raw_lbl):
+    if val in METRIC_SIZE_LABELS:
+        return METRIC_SIZE_LABELS[val]
+    lbl = raw_lbl.replace("'", '"')
+    if val.startswith('square'):
+        m = re.search(r'\[([\d."x]+)', lbl)
+        dim = f' {m.group(1)}' if m else ''
+        return ('Square' + dim + (' (borderless)' if '(borderless)' in lbl else ''))
+    return re.sub(r'\s*\[.*\]', '', lbl).replace('(borderless)', ' (borderless)').strip()
+
+
+def sort_ppd_sizes(sizes):
+    """Group everyday Photo + EU ISO sizes first, then envelopes/regional sizes."""
+    by_val = dict(sizes)
+    primary, secondary = [], []
+    seen = set()
+    for k in PRIMARY_SIZE_ORDER:
+        if k in by_val:
+            primary.append((k, by_val[k]))
+            seen.add(k)
+    for k, lbl in sizes:
+        if k not in seen:
+            secondary.append((k, lbl))
+    return primary, secondary
+
+
+def get_ppd_options(queue):
+    sizes, media, qualities = [], [], []
+    try:
+        url = f'http://localhost:631/printers/{urllib.parse.quote(queue)}.ppd'
+        text = urllib.request.urlopen(url, timeout=4).read().decode('latin-1')
+    except OSError:
+        return sizes, media, qualities
+    for m in re.finditer(r'^\*PageSize\s+([^/:\s]+)/([^:]+):', text, re.M):
+        sizes.append((m.group(1).strip(), m.group(2).strip().replace("'", '"')))
+    for m in re.finditer(r'^\*MediaType\s+([^/:\s]+)/([^:]+):', text, re.M):
+        media.append((m.group(1).strip(), m.group(2).strip()))
+    for m in re.finditer(r'^\*cupsPrintQuality\s+([^/:\s]+)/([^:]+):', text, re.M):
+        qualities.append((m.group(1).strip(), m.group(2).strip()))
+    return sizes, media, qualities
+
+
+def to_grayscale_preview(img):
+    if img is None or img.isNull():
+        return img
+    g = img.convertToFormat(QImage.Format_Grayscale8)
+    return g.convertToFormat(QImage.Format_RGB32)
+
+
+def build_tone_lut(brightness, shadows, contrast):
+    """Lightroom-style pinned-endpoint tone LUT (0 -> 0, 255 -> 255) with shadow toe-lift."""
+    b = max(-50, min(80, int(brightness)))
+    s = max(0, min(50, int(shadows)))
+    c = max(-50, min(50, int(contrast)))
+    inv_gamma = 2.0 ** (-b / 55.0)
+    s_toe = s / 100.0
+    k = c / 350.0
+    lut_f = [0.0] * 256
+    lut = [0] * 256
+    lut_f[255] = 255.0
+    lut[255] = 255
+    for i in range(1, 255):
+        u = i / 255.0
+        if s_toe > 0.0:
+            om = 1.0 - u
+            u = min(1.0, u + s_toe * om * om * om * math.sqrt(u))
+        y = u ** inv_gamma
+        v = max(0.0, min(1.0, y - k * math.sin(2.0 * math.pi * y)))
+        lut_f[i] = v * 255.0
+        lut[i] = max(0, min(255, int(lut_f[i] + 0.5)))
+    return lut, lut_f
+
+
+def apply_preview_tone_curve(img, brightness, shadows, contrast):
+    """Simulate the exact C rastertocanonivec pinned tone curve on a QImage."""
+    if img is None or img.isNull() or (not brightness and not shadows and not contrast):
+        return img
+    lut, lut_f = build_tone_lut(brightness, shadows, contrast)
+    rgb = img.convertToFormat(QImage.Format_RGB888)
+    w, h, bpl = rgb.width(), rgb.height(), rgb.bytesPerLine()
+    if np is not None:
+        arr = np.frombuffer(rgb.constBits(), np.uint8, count=bpl * h).reshape(h, bpl)[:, :w * 3]
+        px = arr.reshape(h, w, 3)
+        lut_arr = np.array(lut, dtype=np.float32)
+        lutf_arr = np.array(lut_f, dtype=np.float32)
+        lum = ((54 * px[..., 0].astype(np.int32) +
+                183 * px[..., 1].astype(np.int32) +
+                18 * px[..., 2].astype(np.int32) + 128) >> 8)
+        safe_lum = np.maximum(lum, 1)
+        ratio = np.where(lum > 0, lutf_arr[lum] / safe_lum, 1.0)[..., None]
+        scaled = np.minimum(px.astype(np.float32) * ratio, 255.0)
+        per_ch = lut_arr[px]
+        out = np.clip(0.5 * per_ch + 0.5 * scaled + 0.5, 0, 255).astype(np.uint8)
+        gray_mask = (px[..., 0] == px[..., 1]) & (px[..., 1] == px[..., 2])
+        if np.any(gray_mask):
+            g_mapped = np.array(lut, dtype=np.uint8)[px[..., 0]]
+            out[gray_mask] = g_mapped[gray_mask, None]
+        out = np.ascontiguousarray(out)
+        return QImage(out.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+    raw = bytearray(rgb.constBits()[:bpl * h])
+    for y in range(h):
+        row = y * bpl
+        for x in range(w):
+            o = row + x * 3
+            raw[o] = lut[raw[o]]
+            raw[o + 1] = lut[raw[o + 1]]
+            raw[o + 2] = lut[raw[o + 2]]
+    return QImage(bytes(raw), w, h, bpl, QImage.Format_RGB888).copy()
+
+
+class PrintPreviewWindow(QMainWindow):
+    def __init__(self, queue, job_id=None, file_path=None):
+        super().__init__()
+        self.queue = queue
+        self.job_id = str(job_id) if job_id is not None else None
+        self.file_path = file_path
+        self.meta = {}
+        self.images = []
+        self.page_idx = 0
+        self.zoom_mode = 'fit'   # 'fit' or float scale factor
+        self.zoom_scale = 1.0
+        self.exit_code = 1       # default to cancelled if window closed in job mode
+        self._decided = False
+
+        title_suffix = f' — Job #{self.job_id} ({self.queue})' if self.job_id else f' — {self.queue}'
+        self.setWindowTitle('Canon Print Preview' + title_suffix)
+        self.setWindowIcon(QIcon.fromTheme('document-print-preview', QIcon.fromTheme('printer')))
+        self.setMinimumSize(620, 480)
+
+        root = QWidget()
+        main_lay = QVBoxLayout(root)
+        main_lay.setContentsMargins(12, 12, 12, 12)
+        main_lay.setSpacing(10)
+
+        # ---- Top Toolbar (Navigation & Zoom) ----
+        bar = QHBoxLayout()
+        self.title_lbl = QLabel('Print Preview')
+        self.title_lbl.setStyleSheet('font-weight: 700; font-size: 14px;')
+
+        self.prev_btn = QPushButton('< Prev')
+        self.prev_btn.clicked.connect(lambda: self.step_page(-1))
+        self.page_lbl = QLabel('Page 1 of 1')
+        self.page_lbl.setAlignment(Qt.AlignCenter)
+        self.page_lbl.setMinimumWidth(100)
+        self.next_btn = QPushButton('Next >')
+        self.next_btn.clicked.connect(lambda: self.step_page(1))
+
+        fit_btn = QPushButton('Fit Page')
+        fit_btn.clicked.connect(self.set_zoom_fit)
+        zout_btn = QPushButton('Zoom -')
+        zout_btn.clicked.connect(lambda: self.adjust_zoom(0.8))
+        zin_btn = QPushButton('Zoom +')
+        zin_btn.clicked.connect(lambda: self.adjust_zoom(1.25))
+        self.paper_mat_btn = QPushButton('White Backdrop')
+        self.paper_mat_btn.setCheckable(True)
+        self.paper_mat_btn.setToolTip(
+            'Switch preview background to Paper White (like Lightroom Soft Proofing)\n'
+            'so the dark UI stops making shadows look artificially bright.'
+        )
+        self.paper_mat_btn.toggled.connect(self.on_paper_mat_toggled)
+
+        bar.addWidget(self.title_lbl, 1)
+        bar.addWidget(self.prev_btn)
+        bar.addWidget(self.page_lbl)
+        bar.addWidget(self.next_btn)
+        bar.addSpacing(12)
+        bar.addWidget(fit_btn)
+        bar.addWidget(zout_btn)
+        bar.addWidget(zin_btn)
+        bar.addWidget(self.paper_mat_btn)
+        if not self.job_id:
+            open_btn = QPushButton('Open File...')
+            open_btn.clicked.connect(self.pick_file)
+            bar.addSpacing(8)
+            bar.addWidget(open_btn)
+        main_lay.addLayout(bar)
+
+        # ---- Center Split: Thumbnails | Page Preview | Settings & Actions ----
+        center = QHBoxLayout()
+        center.setSpacing(12)
+
+        # Thumbnail sidebar
+        self.thumbs = QListWidget()
+        self.thumbs.setIconSize(QSize(84, 110))
+        self.thumbs.setFixedWidth(120)
+        self.thumbs.currentRowChanged.connect(self.on_thumb_selected)
+        center.addWidget(self.thumbs)
+
+        # Scrollable Page Canvas
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet('QScrollArea { background: #3c4043; border-radius: 6px; }')
+        self.canvas = QLabel('Loading print preview...')
+        self.canvas.setAlignment(Qt.AlignCenter)
+        self.canvas.setStyleSheet('background: #3c4043; color: #e8eaed; padding: 16px;')
+        self.scroll.setWidget(self.canvas)
+        center.addWidget(self.scroll, 1)
+
+        # Right Sidebar: Job details + live overrides + Print / Cancel
+        side = QVBoxLayout()
+        side.setSpacing(10)
+
+        info_box = QGroupBox('Job Summary')
+        info_form = QFormLayout(info_box)
+        self.doc_lbl = QLabel('-')
+        self.doc_lbl.setWordWrap(True)
+        self.queue_lbl = QLabel(self.queue)
+        self.size_lbl = QLabel('-')
+        self.size_lbl.setWordWrap(True)
+        self.mode_lbl = QLabel('-')
+        info_form.addRow('Document:', self.doc_lbl)
+        info_form.addRow('Printer:', self.queue_lbl)
+        info_form.addRow('Paper Size:', self.size_lbl)
+        info_form.addRow('Layout:', self.mode_lbl)
+        side.addWidget(info_box)
+
+        opt_box = QGroupBox('Print Settings (Editable Before Print)')
+        opt_form = QFormLayout(opt_box)
+        self.preset_cb = QComboBox()
+        self.preset_cb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        save_pre_btn = QPushButton('+')
+        save_pre_btn.setFixedWidth(28)
+        save_pre_btn.setToolTip('Save current settings as a reusable preset')
+        save_pre_btn.clicked.connect(self.save_current_preset)
+        del_pre_btn = QPushButton('−')
+        del_pre_btn.setFixedWidth(28)
+        del_pre_btn.setToolTip('Delete selected preset')
+        del_pre_btn.clicked.connect(self.delete_current_preset)
+        pre_row = QHBoxLayout()
+        pre_row.setSpacing(4)
+        pre_row.addWidget(self.preset_cb, 1)
+        pre_row.addWidget(save_pre_btn)
+        pre_row.addWidget(del_pre_btn)
+
+        self.size_cb = QComboBox()
+        self.size_cb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.media_cb = QComboBox()
+        self.media_cb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.qual_cb = QComboBox()
+        self.color_cb = QComboBox()
+        self.color_cb.addItem('Color (RGB)', False)
+        self.color_cb.addItem('Grayscale (Monochrome)', True)
+        self.color_cb.currentIndexChanged.connect(self.render_current_page)
+        self.copies_sb = QSpinBox()
+        self.copies_sb.setRange(1, 99)
+        self.copies_sb.setValue(1)
+
+        sizes, media, qualities = get_ppd_options(self.queue)
+        prim_sizes, sec_sizes = sort_ppd_sizes(sizes)
+        for val, lbl in prim_sizes:
+            self.size_cb.addItem(clean_size_label(val, lbl), val)
+        if prim_sizes and sec_sizes:
+            self.size_cb.insertSeparator(self.size_cb.count())
+        for val, lbl in sec_sizes:
+            self.size_cb.addItem(clean_size_label(val, lbl), val)
+        for val, lbl in media:
+            self.media_cb.addItem(lbl, val)
+        for val, lbl in (qualities or [('Normal', 'Normal'), ('High', 'High')]):
+            self.qual_cb.addItem(lbl, val)
+
+        if self.job_id:
+            self.size_cb.currentIndexChanged.connect(self.on_live_size_changed)
+        else:
+            self.size_cb.currentIndexChanged.connect(self.rerender_standalone_file)
+        opt_form.addRow('Preset:', pre_row)
+        opt_form.addRow('Paper Size:', self.size_cb)
+        opt_form.addRow('Media Type:', self.media_cb)
+        opt_form.addRow('Quality:', self.qual_cb)
+        opt_form.addRow('Color Mode:', self.color_cb)
+        opt_form.addRow('Copies:', self.copies_sb)
+        side.addWidget(opt_box)
+
+        # ---- Print Compensation (Lightroom-style midtone lift + shadow toe + S-curve) ----
+        comp_box = QGroupBox('Print Compensation (Tone Curve)')
+        comp_form = QFormLayout(comp_box)
+
+        self.bright_sl = QSlider(Qt.Horizontal)
+        self.bright_sl.setRange(-50, 80)
+        self.bright_sl.setValue(0)
+        self.bright_sl.setToolTip('Midtone gamma lift (-50..+80). Pure black (0) and paper white (255) stay pinned.')
+        self.bright_val_lbl = QLabel('0')
+        self.bright_val_lbl.setFixedWidth(32)
+        self.bright_val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        b_row = QHBoxLayout()
+        b_row.setSpacing(6)
+        b_row.addWidget(self.bright_sl, 1)
+        b_row.addWidget(self.bright_val_lbl)
+
+        self.shadows_sl = QSlider(Qt.Horizontal)
+        self.shadows_sl.setRange(0, 50)
+        self.shadows_sl.setValue(0)
+        self.shadows_sl.setToolTip('Shadow toe lift (0..+50): opens dark hair, trees, and coats without turning pure black text gray.')
+        self.shadows_val_lbl = QLabel('0')
+        self.shadows_val_lbl.setFixedWidth(32)
+        self.shadows_val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        s_row = QHBoxLayout()
+        s_row.setSpacing(6)
+        s_row.addWidget(self.shadows_sl, 1)
+        s_row.addWidget(self.shadows_val_lbl)
+
+        self.contrast_sl = QSlider(Qt.Horizontal)
+        self.contrast_sl.setRange(-50, 50)
+        self.contrast_sl.setValue(0)
+        self.contrast_sl.setToolTip('Smooth S-curve contrast (-50..+50) to keep shadows punchy after midtone lift.')
+        self.contrast_val_lbl = QLabel('0')
+        self.contrast_val_lbl.setFixedWidth(32)
+        self.contrast_val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        c_row = QHBoxLayout()
+        c_row.setSpacing(6)
+        c_row.addWidget(self.contrast_sl, 1)
+        c_row.addWidget(self.contrast_val_lbl)
+
+        self.sim_boost_cb = QCheckBox('Simulate on preview')
+        self.sim_boost_cb.setChecked(False)
+        self.sim_boost_cb.setToolTip(
+            'Off by default (like Lightroom): monitors emit light while paper reflects it,\n'
+            'so boost looks washed out on screen even when it prints accurately.'
+        )
+        reset_comp_btn = QPushButton('Reset')
+        reset_comp_btn.setFixedWidth(58)
+        reset_comp_btn.setToolTip('Reset Brightness, Shadows, and Contrast compensation to 0')
+        reset_comp_btn.clicked.connect(self.reset_compensation)
+        sim_row = QHBoxLayout()
+        sim_row.addWidget(self.sim_boost_cb, 1)
+        sim_row.addWidget(reset_comp_btn)
+
+        self.bright_sl.valueChanged.connect(self.on_compensation_changed)
+        self.shadows_sl.valueChanged.connect(self.on_compensation_changed)
+        self.contrast_sl.valueChanged.connect(self.on_compensation_changed)
+        self.sim_boost_cb.toggled.connect(self.render_current_page)
+
+        comp_form.addRow('Brightness:', b_row)
+        comp_form.addRow('Shadows:', s_row)
+        comp_form.addRow('Contrast:', c_row)
+        comp_form.addRow('', sim_row)
+        side.addWidget(comp_box)
+
+        self.reload_presets_combo()
+        self.preset_cb.activated.connect(self.apply_selected_preset)
+
+        side.addStretch(1)
+
+        self.hint_lbl = QLabel(
+            'Review the rendered page(s) before printing.\n'
+            'Press "Print" to send to the printer, or "Cancel Print" to abort.'
+        )
+        self.hint_lbl.setWordWrap(True)
+        self.hint_lbl.setStyleSheet('color: #9aa0a6; font-size: 12px;')
+        side.addWidget(self.hint_lbl)
+
+        self.print_btn = QPushButton('Print')
+        self.print_btn.setDefault(True)
+        self.print_btn.setMinimumHeight(38)
+        self.print_btn.clicked.connect(self.approve_print)
+
+        self.cancel_btn = QPushButton('Cancel Print')
+        self.cancel_btn.setMinimumHeight(38)
+        self.cancel_btn.clicked.connect(self.cancel_print)
+
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(self.cancel_btn, 1)
+        btn_row.addWidget(self.print_btn, 1)
+        side.addLayout(btn_row)
+
+        side_widget = QWidget()
+        side_widget.setLayout(side)
+        side_widget.setMinimumWidth(330)
+        side_widget.setMaximumWidth(370)
+        center.addWidget(side_widget)
+
+        main_lay.addLayout(center, 1)
+        self.setCentralWidget(root)
+
+        QShortcut(QKeySequence(Qt.Key_Return), self, self.approve_print)
+        QShortcut(QKeySequence(Qt.Key_Enter), self, self.approve_print)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self.cancel_print)
+        QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self.step_page(-1))
+        QShortcut(QKeySequence(Qt.Key_Right), self, lambda: self.step_page(1))
+
+        if self.job_id:
+            self.load_live_job()
+        elif self.file_path:
+            QTimer.singleShot(50, self.rerender_standalone_file)
+
+    def load_live_job(self):
+        meta_path = os.path.join(RUNDIR, f'preview-{self.job_id}.json')
+        try:
+            self.meta = json.load(open(meta_path))
+        except (OSError, ValueError):
+            self.meta = {'job_id': self.job_id, 'title': f'Job {self.job_id}', 'pages': 1}
+
+        npages = int(self.meta.get('pages', 1))
+        self.images = []
+        for i in range(1, npages + 1):
+            ppm = os.path.join(RUNDIR, f'preview-{self.job_id}-{i}.ppm')
+            img = QImage(ppm)
+            if not img.isNull():
+                self.images.append(img)
+
+        title = self.meta.get('title') or f'Job #{self.job_id}'
+        self.title_lbl.setText(f'Print Preview — {title}')
+        self.doc_lbl.setText(title)
+        ps = self.meta.get('page_size', 'A4')
+        bl = self.meta.get('borderless', False)
+        self.size_lbl.setText(f'{ps} ("Borderless" full bleed)' if bl else f'{ps} (Standard margins)')
+        dup = self.meta.get('duplex', False)
+        self.mode_lbl.setText('2-Sided' if dup else '1-Sided')
+
+        self.size_cb.blockSignals(True)
+        if self.size_cb.findData(ps) >= 0:
+            self.size_cb.setCurrentIndex(self.size_cb.findData(ps))
+        self.size_cb.blockSignals(False)
+
+        mt = self.meta.get('media_type', 'plain')
+        if self.media_cb.findData(mt) >= 0:
+            self.media_cb.setCurrentIndex(self.media_cb.findData(mt))
+
+        q = self.meta.get('quality', 'Normal')
+        if self.qual_cb.findData(q) >= 0:
+            self.qual_cb.setCurrentIndex(self.qual_cb.findData(q))
+
+        mono = bool(self.meta.get('monochrome', False))
+        self.color_cb.blockSignals(True)
+        self.color_cb.setCurrentIndex(1 if mono else 0)
+        self.color_cb.blockSignals(False)
+
+        self.copies_sb.setValue(max(1, int(self.meta.get('copies', 1))))
+        self.set_compensation(int(self.meta.get('brightness', 0)),
+                              int(self.meta.get('shadows', 0)),
+                              int(self.meta.get('contrast', 0)))
+
+        self.populate_thumbs()
+        self.render_current_page()
+
+    def on_paper_mat_toggled(self, checked):
+        bg = '#f2f0eb' if checked else '#3c4043'
+        fg = '#202124' if checked else '#e8eaed'
+        self.scroll.setStyleSheet(f'QScrollArea {{ background: {bg}; border-radius: 6px; }}')
+        self.canvas.setStyleSheet(f'background: {bg}; color: {fg}; padding: 16px;')
+        self.render_current_page()
+
+    def set_compensation(self, b, s, c):
+        b = max(-50, min(80, int(b)))
+        s = max(0, min(50, int(s)))
+        c = max(-50, min(50, int(c)))
+        self.bright_sl.blockSignals(True)
+        self.shadows_sl.blockSignals(True)
+        self.contrast_sl.blockSignals(True)
+        self.bright_sl.setValue(b)
+        self.shadows_sl.setValue(s)
+        self.contrast_sl.setValue(c)
+        self.bright_sl.blockSignals(False)
+        self.shadows_sl.blockSignals(False)
+        self.contrast_sl.blockSignals(False)
+        self.bright_val_lbl.setText(f'{b:+d}' if b else '0')
+        self.shadows_val_lbl.setText(f'+{s}' if s else '0')
+        self.contrast_val_lbl.setText(f'{c:+d}' if c else '0')
+        if self.sim_boost_cb.isChecked():
+            self.render_current_page()
+
+    def reset_compensation(self):
+        self.set_compensation(0, 0, 0)
+
+    def on_compensation_changed(self):
+        b = self.bright_sl.value()
+        s = self.shadows_sl.value()
+        c = self.contrast_sl.value()
+        self.bright_val_lbl.setText(f'{b:+d}' if b else '0')
+        self.shadows_val_lbl.setText(f'+{s}' if s else '0')
+        self.contrast_val_lbl.setText(f'{c:+d}' if c else '0')
+        if self.sim_boost_cb.isChecked():
+            self.render_current_page()
+
+    def reload_presets_combo(self):
+        self.preset_cb.blockSignals(True)
+        self.preset_cb.clear()
+        self.preset_cb.addItem('Select preset...', None)
+        for p in load_presets():
+            self.preset_cb.addItem(p['name'], p)
+        self.preset_cb.blockSignals(False)
+
+    def apply_selected_preset(self, idx):
+        p = self.preset_cb.itemData(idx)
+        if not p:
+            return
+        base_paper = p.get('paper', 'A4')
+        bl = bool(p.get('borderless', False))
+        target_size = f'{base_paper}.bl' if bl and self.size_cb.findData(f'{base_paper}.bl') >= 0 else base_paper
+        if self.size_cb.findData(target_size) >= 0:
+            self.size_cb.setCurrentIndex(self.size_cb.findData(target_size))
+        if 'media' in p and self.media_cb.findData(p['media']) >= 0:
+            self.media_cb.setCurrentIndex(self.media_cb.findData(p['media']))
+        if 'quality' in p and self.qual_cb.findData(p['quality']) >= 0:
+            self.qual_cb.setCurrentIndex(self.qual_cb.findData(p['quality']))
+        if 'monochrome' in p:
+            self.color_cb.setCurrentIndex(1 if p['monochrome'] else 0)
+        self.set_compensation(p.get('brightness', 0), p.get('shadows', 0), p.get('contrast', 0))
+
+    def save_current_preset(self):
+        ps = self.size_cb.currentData() or 'A4'
+        bl = ps.endswith('.bl')
+        base_paper = ps[:-3] if bl else ps
+        b = self.bright_sl.value()
+        s = self.shadows_sl.value()
+        c = self.contrast_sl.value()
+        parts = []
+        if b:
+            parts.append(f'B{b:+d}')
+        if s:
+            parts.append(f'S+{s}')
+        if c:
+            parts.append(f'C{c:+d}')
+        boost_tag = f' [{" ".join(parts)}]' if parts else ''
+        default_name = (f'{base_paper}{" Borderless" if bl else ""} — '
+                        f'{self.media_cb.currentText()} ({self.qual_cb.currentText()}){boost_tag}')
+        name, ok = QInputDialog.getText(self, 'Save Quick Preset', 'Preset name:', text=default_name)
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        presets = [p for p in load_presets() if p.get('name') != name]
+        presets.insert(0, {
+            'name': name,
+            'paper': base_paper,
+            'borderless': bl,
+            'media': self.media_cb.currentData() or 'plain',
+            'quality': self.qual_cb.currentData() or 'Normal',
+            'monochrome': bool(self.color_cb.currentData()),
+            'brightness': b,
+            'shadows': s,
+            'contrast': c,
+            'layout': 0,
+            'fill': 0,
+        })
+        save_presets(presets)
+        self.reload_presets_combo()
+        self.preset_cb.setCurrentIndex(1)
+
+    def delete_current_preset(self):
+        p = self.preset_cb.currentData()
+        if not p:
+            return
+        presets = [x for x in load_presets() if x.get('name') != p.get('name')]
+        save_presets(presets)
+        self.reload_presets_combo()
+
+    def on_live_size_changed(self):
+        ps = self.size_cb.currentData() or 'A4'
+        bl = ps.endswith('.bl')
+        self.size_lbl.setText(f'{ps} ("Borderless" full bleed)' if bl else f'{ps} (Standard margins)')
+        self.render_current_page()
+
+    def pick_file(self):
+        f, _ = QFileDialog.getOpenFileName(
+            self, 'Select Document or Photo to Preview',
+            os.path.expanduser('~'),
+            'Printable Files (*.pdf *.jpg *.jpeg *.png *.tif *.tiff *.webp *.ps *.txt);;All Files (*)'
+        )
+        if f:
+            self.file_path = f
+            self.rerender_standalone_file()
+
+    def rerender_standalone_file(self):
+        if not self.file_path or not os.path.isfile(self.file_path):
+            return
+        self.canvas.setText('Rendering exact 600 DPI driver preview...')
+        QApplication.processEvents()
+
+        tmpdir = tempfile.mkdtemp(prefix='canon-preview-')
+        try:
+            bindir = os.path.join(tmpdir, 'bin')
+            os.makedirs(os.path.join(bindir, 'filter'), exist_ok=True)
+            for f in os.listdir('/usr/lib/cups/filter'):
+                src = os.path.join('/usr/lib/cups/filter', f)
+                dst = os.path.join(bindir, 'filter', f)
+                if not os.path.exists(dst):
+                    os.symlink(src, dst)
+            conf = os.path.join(tmpdir, 'cups-files.conf')
+            open(conf, 'w').write(f'ServerBin {bindir}\nDataDir /usr/share/cups\n')
+            ppd_path = os.path.join(tmpdir, 'printer.ppd')
+            url = f'http://localhost:631/printers/{urllib.parse.quote(self.queue)}.ppd'
+            urllib.request.urlretrieve(url, ppd_path)
+
+            ps = self.size_cb.currentData() or 'A4'
+            mt = self.media_cb.currentData() or 'plain'
+            qual = self.qual_cb.currentData() or 'Normal'
+
+            # Run cupsfilter with CNPrintPreview=True and auto-cancel after PPMs are written
+            env = dict(CUPS_ENV, CANON_IVEC_RUNDIR=tmpdir)
+            open(os.path.join(tmpdir, 'cancel-99999'), 'w').close()
+            cmd = [
+                '/usr/sbin/cupsfilter', '-c', conf, '-p', ppd_path, '-m', 'printer/foo',
+                '-j', '99999', '-o', f'PageSize={ps}', '-o', f'MediaType={mt}',
+                '-o', f'cupsPrintQuality={qual}', '-o', 'CNPrintPreview=True',
+                '-e', self.file_path
+            ]
+            # Wait for preview-99999.json by launching cupsfilter and approving/cancelling once generated
+            os.unlink(os.path.join(tmpdir, 'cancel-99999'))
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+            meta_file = os.path.join(tmpdir, 'preview-99999.json')
+            for _ in range(150):
+                if os.path.isfile(meta_file) and os.path.getsize(meta_file) > 10:
+                    break
+                if proc.poll() is not None:
+                    break
+                QTimer.singleShot(50, lambda: None)
+                QApplication.processEvents()
+                import time
+                time.sleep(0.05)
+
+            self.images = []
+            if os.path.isfile(meta_file):
+                self.meta = json.load(open(meta_file))
+                for i in range(1, int(self.meta.get('pages', 1)) + 1):
+                    ppm = os.path.join(tmpdir, f'preview-99999-{i}.ppm')
+                    img = QImage(ppm)
+                    if not img.isNull():
+                        self.images.append(img.copy())
+            open(os.path.join(tmpdir, 'cancel-99999'), 'w').close()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+
+            self.doc_lbl.setText(os.path.basename(self.file_path))
+            self.title_lbl.setText(f'Print Preview — {os.path.basename(self.file_path)}')
+            self.size_lbl.setText(f'{ps} ("Borderless")' if ps.endswith('.bl') else ps)
+            self.mode_lbl.setText('1-Sided')
+            self.page_idx = 0
+            self.populate_thumbs()
+            self.render_current_page()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def populate_thumbs(self):
+        self.thumbs.blockSignals(True)
+        self.thumbs.clear()
+        for i, img in enumerate(self.images):
+            thumb = img.scaled(84, 110, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            item = QListWidgetItem(QIcon(QPixmap.fromImage(thumb)), f'Page {i + 1}')
+            self.thumbs.addItem(item)
+        self.thumbs.setVisible(len(self.images) > 1)
+        if self.images:
+            self.thumbs.setCurrentRow(self.page_idx)
+        self.thumbs.blockSignals(False)
+
+    def on_thumb_selected(self, row):
+        if 0 <= row < len(self.images):
+            self.page_idx = row
+            self.render_current_page()
+
+    def step_page(self, delta):
+        if not self.images:
+            return
+        self.page_idx = max(0, min(len(self.images) - 1, self.page_idx + delta))
+        self.thumbs.blockSignals(True)
+        self.thumbs.setCurrentRow(self.page_idx)
+        self.thumbs.blockSignals(False)
+        self.render_current_page()
+
+    def set_zoom_fit(self):
+        self.zoom_mode = 'fit'
+        self.render_current_page()
+
+    def adjust_zoom(self, factor):
+        if self.zoom_mode == 'fit':
+            self.zoom_mode = 'manual'
+            self.zoom_scale = 1.0
+        self.zoom_scale = max(0.25, min(3.0, self.zoom_scale * factor))
+        self.render_current_page()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.zoom_mode == 'fit':
+            self.render_current_page()
+
+    def render_current_page(self):
+        n = len(self.images)
+        if n == 0:
+            self.canvas.setText('No preview pages loaded.')
+            self.page_lbl.setText('0 / 0')
+            self.prev_btn.setEnabled(False)
+            self.next_btn.setEnabled(False)
+            return
+
+        self.page_lbl.setText(f'Page {self.page_idx + 1} of {n}')
+        self.prev_btn.setEnabled(self.page_idx > 0)
+        self.next_btn.setEnabled(self.page_idx < n - 1)
+
+        img = self.images[self.page_idx]
+        if self.sim_boost_cb.isChecked() and (
+            self.bright_sl.value() or self.shadows_sl.value() or self.contrast_sl.value()
+        ):
+            img = apply_preview_tone_curve(
+                img, self.bright_sl.value(), self.shadows_sl.value(), self.contrast_sl.value()
+            )
+        if self.color_cb.currentData():
+            img = to_grayscale_preview(img)
+
+        if self.zoom_mode == 'fit':
+            avail = self.scroll.viewport().size() - QSize(40, 40)
+            target = img.scaled(max(200, avail.width()), max(240, avail.height()),
+                                Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        else:
+            target = img.scaled(int(img.width() * self.zoom_scale), int(img.height() * self.zoom_scale),
+                                Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+        # Draw page with realistic paper border (supports Paper Mat soft-proof background)
+        paper_mat = self.paper_mat_btn.isChecked()
+        framed = QPixmap(target.width() + 16, target.height() + 16)
+        framed.fill(QColor('#f2f0eb' if paper_mat else '#3c4043'))
+        p = QPainter(framed)
+        p.fillRect(9, 9, target.width(), target.height(), QColor('#d0cdc6' if paper_mat else '#202124'))
+        p.drawImage(6, 6, target)
+        p.setPen(QPen(QColor('#b8b4ac' if paper_mat else '#80868b'), 1))
+        p.drawRect(6, 6, target.width() - 1, target.height() - 1)
+        p.end()
+
+        self.canvas.setPixmap(framed)
+
+    def approve_print(self):
+        self._decided = True
+        b = self.bright_sl.value()
+        s = self.shadows_sl.value()
+        c = self.contrast_sl.value()
+        cp = self.copies_sb.value()
+        if self.job_id:
+            approve_path = os.path.join(RUNDIR, f'approve-{self.job_id}')
+            mono = 1 if self.color_cb.currentData() else 0
+            media = self.media_cb.currentData() or 'plain'
+            qual = self.qual_cb.currentData() or 'Normal'
+            ps = self.size_cb.currentData() or self.meta.get('page_size', 'A4')
+            try:
+                with open(approve_path, 'w') as f:
+                    f.write(f'size={ps}\ncopies={cp}\nmonochrome={mono}\nmedia={media}\n'
+                            f'quality={qual}\nbrightness={b}\nshadows={s}\ncontrast={c}\n')
+            except OSError as e:
+                QMessageBox.critical(self, 'Could not approve job', str(e))
+                return
+            self.exit_code = 0
+            self.close()
+        elif self.file_path and os.path.isfile(self.file_path):
+            ps = self.size_cb.currentData() or 'A4'
+            mt = self.media_cb.currentData() or 'plain'
+            qual = self.qual_cb.currentData() or 'Normal'
+            color = 'Gray' if self.color_cb.currentData() else 'RGB'
+            cmd = [
+                'lp', '-d', self.queue, '-n', str(cp),
+                '-o', f'PageSize={ps}', '-o', f'MediaType={mt}',
+                '-o', f'cupsPrintQuality={qual}', '-o', f'ColorModel={color}',
+                '-o', f'CNPrintBrightness={b}', '-o', f'CNPrintShadows={s}',
+                '-o', f'CNPrintContrast={c}',
+                '-o', 'CNSkipPreview=True', self.file_path
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True, env=CUPS_ENV)
+            if r.returncode != 0:
+                QMessageBox.critical(self, 'Print Failed', r.stderr.strip())
+                return
+            self.exit_code = 0
+            self.close()
+
+    def cancel_print(self):
+        self._decided = True
+        if self.job_id:
+            cancel_path = os.path.join(RUNDIR, f'cancel-{self.job_id}')
+            try:
+                open(cancel_path, 'w').close()
+            except OSError:
+                pass
+            subprocess.run(['cancel', f'{self.queue}-{self.job_id}'],
+                           capture_output=True, env=CUPS_ENV)
+        self.exit_code = 1
+        self.close()
+
+    def closeEvent(self, event):
+        if self.job_id and not self._decided:
+            # Closing the window without clicking Print cancels the held job
+            cancel_path = os.path.join(RUNDIR, f'cancel-{self.job_id}')
+            try:
+                open(cancel_path, 'w').close()
+            except OSError:
+                pass
+            subprocess.run(['cancel', f'{self.queue}-{self.job_id}'],
+                           capture_output=True, env=CUPS_ENV)
+        super().closeEvent(event)
+
+
+def default_queue():
+    r = subprocess.run(['lpstat', '-d'], capture_output=True, text=True, env=CUPS_ENV)
+    if ':' in r.stdout:
+        return r.stdout.split(':', 1)[1].strip()
+    queues = subprocess.run(['lpstat', '-e'], capture_output=True, text=True, env=CUPS_ENV).stdout.split()
+    return queues[0] if queues else ''
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Canon Print Preview')
+    ap.add_argument('--queue', default=None, help='CUPS queue name')
+    ap.add_argument('--job', default=None, help='Held CUPS job ID waiting for preview')
+    ap.add_argument('file', nargs='?', default=None, help='Optional file to preview and print')
+    args = ap.parse_args()
+
+    q = args.queue or default_queue()
+    app = QApplication(sys.argv)
+    app.setApplicationName('Canon Print Preview')
+    app.setDesktopFileName('canon-print-preview')
+    w = PrintPreviewWindow(q, job_id=args.job, file_path=args.file)
+    screen = app.primaryScreen()
+    if screen:
+        avail = screen.availableGeometry()
+        w.resize(min(960, max(660, avail.width() - 100)),
+                 min(760, max(560, avail.height() - 80)))
+    else:
+        w.resize(940, 740)
+    w.show()
+    app.exec()
+    rc = w.exit_code
+    import shiboken6
+    shiboken6.delete(w)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

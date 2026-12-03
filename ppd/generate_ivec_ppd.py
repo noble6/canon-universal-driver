@@ -185,6 +185,12 @@ def ppd_for(m, version):
                    '*Duplex DuplexTumble/Short Edge: "<</Duplex true/Tumble true>>setpagedevice"\n'
                    '*CloseUI: *Duplex\n\n')
 
+    out.append('*OpenUI *CNPrintPreview/Preview Before Printing: PickOne\n'
+               '*OrderDependency: 10 AnySetup *CNPrintPreview\n*DefaultCNPrintPreview: False\n'
+               '*CNPrintPreview False/Off: ""\n'
+               '*CNPrintPreview True/On (show preview window before printing): ""\n'
+               '*CloseUI: *CNPrintPreview\n\n')
+
     out.append('*DefaultFont: Courier\n*Font Courier: Standard "(002.004S)" Standard ROM\n')
     return ''.join(out)
 
