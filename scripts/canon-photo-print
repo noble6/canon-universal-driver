@@ -9,9 +9,13 @@ builds the sheets as a PDF at the exact page size, and prints with
 photo-friendly settings (photo paper, High quality, borderless where the
 printer supports it).  Needs PySide6.
 """
+import atexit
+import gc
 import json
+import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -21,17 +25,19 @@ import urllib.request
 from functools import lru_cache
 
 try:
-    import numpy as np          # colour adjustments; optional
+    import numpy as np          # colour adjustments & output sharpening; optional
 except ImportError:
     np = None
 
 try:
     from PySide6.QtCore import QLibraryInfo, QMarginsF, QPointF, QRectF, QSize, QSizeF, Qt, QTimer
-    from PySide6.QtGui import (QColor, QFont, QIcon, QImage, QImageReader, QPageLayout, QPageSize, QPainter,
-                               QPdfWriter, QPen, QPixmap)
-    from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
-                                   QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                                   QPushButton, QSlider, QSpinBox, QVBoxLayout, QWidget, QGroupBox, QDialog,
+    from PySide6.QtGui import (QColor, QColorSpace, QFont, QIcon, QImage, QImageReader, QKeySequence,
+                               QPageLayout, QPageSize, QPainter, QPdfWriter, QPen, QPixmap,
+                               QShortcut, QTransform)
+    from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
+                                   QFormLayout, QHBoxLayout, QInputDialog, QLabel, QListWidget,
+                                   QListWidgetItem, QMainWindow, QMessageBox, QPushButton, QSizePolicy,
+                                   QSlider, QSpinBox, QVBoxLayout, QWidget, QGroupBox, QDialog,
                                    QDoubleSpinBox, QDialogButtonBox)
 except ImportError:
     sys.exit('canon-photo-print needs PySide6 (Arch: sudo pacman -S pyside6, Debian: python3-pyside6.*)')
@@ -127,6 +133,32 @@ MM = 72 / 25.4
 EXTENSIONS = [('Small (least zoom)', 0.8), ('Normal', 1.5), ('Large (safest)', 2.5)]
 CONFIG = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'canon-ivec',
                       'photo-print.json')
+PRESETS_FILE = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'canon-ivec',
+                            'presets.json')
+
+DEFAULT_PRESETS = [
+    {'name': '4"x6" Borderless Photo', 'paper': '4x6', 'borderless': True, 'media': 'glossygold', 'quality': 'High', 'layout': 0, 'fill': 0},
+    {'name': '5"x7" Borderless Photo', 'paper': '5x7in', 'borderless': True, 'media': 'glossygold', 'quality': 'High', 'layout': 0, 'fill': 0},
+    {'name': 'A4 Borderless Photo', 'paper': 'A4', 'borderless': True, 'media': 'glossygold', 'quality': 'High', 'layout': 0, 'fill': 0},
+    {'name': 'A4 4-up Photo Sheet', 'paper': 'A4', 'borderless': False, 'media': 'glossygold', 'quality': 'High', 'layout': 2, 'fill': 0},
+    {'name': '5"x5" Square Borderless', 'paper': 'square127', 'borderless': True, 'media': 'glossygold', 'quality': 'High', 'layout': 0, 'fill': 0},
+    {'name': 'A4 Plain Document', 'paper': 'A4', 'borderless': False, 'media': 'plain', 'quality': 'Normal', 'layout': 0, 'fill': 1},
+]
+
+
+def load_presets():
+    try:
+        data = json.load(open(PRESETS_FILE))
+        if isinstance(data, list) and data:
+            return data
+    except (OSError, ValueError):
+        pass
+    return list(DEFAULT_PRESETS)
+
+
+def save_presets(presets):
+    os.makedirs(os.path.dirname(PRESETS_FILE), exist_ok=True)
+    json.dump(presets, open(PRESETS_FILE, 'w'), indent=1)
 
 
 def load_config():
@@ -154,79 +186,191 @@ def on_paper(size, shift_mm=0.0):
     return v.translated(shift_mm * MM * v.width() / size['w'], 0)
 
 
+PRIMARY_BASE_SIZES = ['4x6', '5x7in', 'A4', 'A5', 'a6', 'A6', '8x10', 'square127', 'square89']
+METRIC_PAPER_LABELS = {
+    '4x6': '4"x6" (10×15 cm)',
+    '5x7in': '5"x7" (13×18 cm)',
+    '8x10': '8"x10" (20×25 cm)',
+    'square127': 'Square 5"x5" (13×13 cm)',
+    'square89': 'Square 3.5"x3.5" (9×9 cm)',
+}
+
+
 def base_sizes(sizes):
-    """Paper choices without the .bl duplicates; photo sizes first."""
+    """Paper choices without .bl duplicates: common Photo + EU ISO sizes first."""
     names = [n for n in sizes if not n.endswith('.bl')]
-    def key(n):
-        s = sizes[n]
-        return (0 if max(s['w'], s['h']) <= 600 else 1, s['w'] * s['h'])
-    return sorted(names, key=key)
+    name_set = set(names)
+    primary = [k for k in PRIMARY_BASE_SIZES if k in name_set]
+    seen = set(primary)
+    secondary = sorted(
+        (n for n in names if n not in seen),
+        key=lambda n: (1 if 'envelop' in n.lower() else 0, sizes[n]['w'] * sizes[n]['h'])
+    )
+    return primary, secondary
 
 
 # ---- layout and rendering ----
 
+def to_srgb(img):
+    """Convert embedded wide-gamut ICC profiles (Display P3, Adobe RGB, ProPhoto)
+    to sRGB so the printer's sRGB -> ChromaLife100 LUT gets accurate colours."""
+    if img is None or img.isNull():
+        return None
+    cs = img.colorSpace()
+    if cs.isValid():
+        srgb = QColorSpace(QColorSpace.NamedColorSpace.SRgb)
+        if cs != srgb:
+            converted = img.convertedToColorSpace(srgb)
+            if not converted.isNull():
+                img = converted
+    return img
+
+
 def load_image(path):
     r = QImageReader(path)
     r.setAutoTransform(True)        # respect EXIF orientation from phones and cameras
-    img = r.read()
-    return img if not img.isNull() else None
+    return to_srgb(r.read())
 
 
 @lru_cache(maxsize=64)
 def preview_source(path):
-    """Downscaled copy for the on-screen preview and the photo list.  Decoding
-    at the target size (JPEG can) is much faster than scaling afterwards."""
+    """Downscaled copy for the on-screen preview (fast scaled decode when supported)."""
     r = QImageReader(path)
     r.setAutoTransform(True)
-    size = r.size()
-    if size.isValid() and max(size.width(), size.height()) > 1400:
-        r.setScaledSize(size.scaled(1400, 1400, Qt.KeepAspectRatio))
-    img = r.read()
-    if img.isNull():
+    sz = r.size()
+    if sz.isValid() and max(sz.width(), sz.height()) > 1400:
+        r.setScaledSize(sz.scaled(1400, 1400, Qt.KeepAspectRatio))
+    img = to_srgb(r.read())
+    if img is None:
         return None
-    if max(img.width(), img.height()) > 1400:       # format without a size header
+    if max(img.width(), img.height()) > 1400:
         img = img.scaled(1400, 1400, Qt.KeepAspectRatio, Qt.SmoothTransformation)
     return img
 
 
-ADJUST_KEYS = ('brightness', 'contrast', 'saturation', 'cyan', 'magenta', 'yellow')
+ADJUST_KEYS = ('brightness', 'shadows', 'contrast', 'saturation', 'cyan', 'magenta', 'yellow')
+SHARPEN_MODES = [
+    ('Off', 0.0),
+    ('Standard (Glossy)', 0.55),
+    ('Strong (Matte)', 0.95),
+]
+FILL_FILL = 'fill'
+FILL_FIT = 'fit'
+FILL_MAT = 'mat'
 
 
-def adjust(img, a):
-    """Colour adjustment, sliders -50..50.  Cyan/magenta/yellow work like a
-    printer's colour balance: more cyan takes red out, more magenta takes
-    green out, more yellow takes blue out."""
-    if img is None or np is None or not a or not any(a.values()):
+def build_tone_lut(brightness, shadows, contrast):
+    """Lightroom-style pinned-endpoint tone LUT (0 -> 0, 255 -> 255) with shadow toe-lift."""
+    b = max(-50, min(80, int(brightness)))
+    s = max(0, min(50, int(shadows)))
+    c = max(-50, min(50, int(contrast)))
+    inv_gamma = 2.0 ** (-b / 55.0)
+    s_toe = s / 100.0
+    k = c / 350.0
+    lut_f = [0.0] * 256
+    lut = [0] * 256
+    lut_f[255] = 255.0
+    lut[255] = 255
+    for i in range(1, 255):
+        u = i / 255.0
+        if s_toe > 0.0:
+            om = 1.0 - u
+            u = min(1.0, u + s_toe * om * om * om * math.sqrt(u))
+        y = u ** inv_gamma
+        v = max(0.0, min(1.0, y - k * math.sin(2.0 * math.pi * y)))
+        lut_f[i] = v * 255.0
+        lut[i] = max(0, min(255, int(lut_f[i] + 0.5)))
+    return lut, lut_f
+
+
+def sharpen_luminance(arr, amount):
+    """Luminance-only 5x5 Gaussian unsharp mask with soft noise threshold for
+    inkjet dot-gain compensation (no chromatic fringes, skies stay smooth)."""
+    if amount <= 0.0 or arr.shape[0] < 6 or arr.shape[1] < 6:
+        return arr
+    lum = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+    b = lum
+    for _ in range(2):
+        p = np.pad(b, ((0, 0), (1, 1)), mode='edge')
+        b = 0.25 * p[:, :-2] + 0.5 * p[:, 1:-1] + 0.25 * p[:, 2:]
+        p = np.pad(b, ((1, 1), (0, 0)), mode='edge')
+        b = 0.25 * p[:-2, :] + 0.5 * p[1:-1, :] + 0.25 * p[2:, :]
+    diff = lum - b
+    mask = np.maximum(0.0, np.abs(diff) - 1.5) * np.sign(diff)
+    return arr + (amount * mask)[..., None]
+
+
+def adjust(img, a, apply_tone=True, sharpen_amt=0.0):
+    """Colour & Lightroom-style pinned tone adjustment."""
+    if img is None or np is None:
+        return img
+    a = a or {}
+    has_cmy_sat = any(a.get(k, 0) for k in ('cyan', 'magenta', 'yellow', 'saturation'))
+    has_tone = apply_tone and (a.get('brightness', 0) or a.get('shadows', 0) or a.get('contrast', 0))
+    if not has_cmy_sat and not has_tone and sharpen_amt <= 0.0:
         return img
     img = img.convertToFormat(QImage.Format_RGB888)
     w, h, bpl = img.width(), img.height(), img.bytesPerLine()
     arr = np.frombuffer(img.constBits(), np.uint8, count=bpl * h).reshape(h, bpl)[:, :w * 3]
     arr = arr.reshape(h, w, 3).astype(np.float32)
     for ch, key in enumerate(('cyan', 'magenta', 'yellow')):
-        arr[..., ch] *= 1.0 - a[key] / 200.0
-    if a['saturation']:
+        if a.get(key, 0):
+            arr[..., ch] *= 1.0 - a[key] / 200.0
+    if a.get('saturation', 0):
         lum = arr @ np.array([0.2126, 0.7152, 0.0722], np.float32)
         arr = lum[..., None] + (arr - lum[..., None]) * (1.0 + a['saturation'] / 50.0)
-    if a['contrast']:
-        arr = (arr - 128.0) * (1.0 + a['contrast'] / 50.0) + 128.0
-    if a['brightness']:
-        arr += a['brightness'] * 1.5
-    out = np.ascontiguousarray(np.clip(arr, 0, 255).astype(np.uint8))
+    if has_tone:
+        px = np.clip(arr + 0.5, 0, 255).astype(np.uint8)
+        lut, lut_f = build_tone_lut(a.get('brightness', 0), a.get('shadows', 0), a.get('contrast', 0))
+        lut_arr = np.array(lut, dtype=np.float32)
+        lutf_arr = np.array(lut_f, dtype=np.float32)
+        lum_i = ((54 * px[..., 0].astype(np.int32) +
+                  183 * px[..., 1].astype(np.int32) +
+                  18 * px[..., 2].astype(np.int32) + 128) >> 8)
+        safe_lum = np.maximum(lum_i, 1)
+        ratio = np.where(lum_i > 0, lutf_arr[lum_i] / safe_lum, 1.0)[..., None]
+        scaled = np.minimum(px.astype(np.float32) * ratio, 255.0)
+        arr = 0.5 * lut_arr[px] + 0.5 * scaled
+        gray_mask = (px[..., 0] == px[..., 1]) & (px[..., 1] == px[..., 2])
+        if np.any(gray_mask):
+            g_mapped = lut_arr[px[..., 0]]
+            arr[gray_mask] = g_mapped[gray_mask, None]
+    if sharpen_amt > 0.0:
+        arr = sharpen_luminance(arr, sharpen_amt)
+    out = np.ascontiguousarray(np.clip(arr + 0.5, 0, 255).astype(np.uint8))
     return QImage(out.data, w, h, 3 * w, QImage.Format_RGB888).copy()
 
 
-def cells(size, borderless, count, cols, rows, geo=None):
+def normalize_fill_mode(fill):
+    if isinstance(fill, str) and fill in (FILL_FILL, FILL_FIT, FILL_MAT):
+        return fill
+    return FILL_FILL if fill else FILL_FIT
+
+
+def cells(size, borderless, count, cols, rows, geo=None, fill=FILL_FILL):
     """Photo rectangles (points, top-left origin) on a portrait sheet.
     geo: {'shift': mm the sheet sits right of centre, 'bleed': mm}."""
+    mode = normalize_fill_mode(fill)
     w, h = size['w'], size['h']
-    if borderless and size.get('visible') is not None and count == 1:
+    if mode == FILL_MAT:
+        mat = 5.0 * MM
+        if borderless and size.get('visible') is not None:
+            geo = geo or {}
+            base = on_paper(size, geo.get('shift', 0.0)).adjusted(mat, mat, -mat, -mat)
+            x0, y0, x1, y1 = base.left(), base.top(), base.right(), base.bottom()
+        elif borderless:
+            x0, y0, x1, y1 = mat, mat, w - mat, h - mat
+        else:
+            l, b, r, t = size['area']
+            x0, y0, x1, y1 = max(l, mat), max(h - t, mat), min(r, w - mat), min(h - b, h - mat)
+    elif borderless and size.get('visible') is not None and count == 1:
         # Lay the photo out for what reaches the paper (the overhang is
         # uneven: 2 mm top, 5 mm bottom on a G3010), at the sheet's measured
         # sideways position, plus the chosen extension.
         geo = geo or {}
         b = geo.get('bleed', 1.5) * MM
         return [on_paper(size, geo.get('shift', 0.0)).adjusted(-b, -b, b, b)]
-    if borderless:
+    elif borderless:
         x0, y0, x1, y1 = 0.0, 0.0, w, h
     else:
         l, b, r, t = size['area']
@@ -237,49 +381,82 @@ def cells(size, borderless, count, cols, rows, geo=None):
     return [QRectF(x0 + c * (cw + gap), y0 + r * (ch + gap), cw, ch) for r in range(rows) for c in range(cols)]
 
 
-def draw_photo(p, img, rect, fill):
-    """Draw img into rect, rotating it when that fits the cell better."""
-    landscape_img = img.width() > img.height()
-    landscape_cell = rect.width() > rect.height()
-    p.save()
-    if landscape_img != landscape_cell:
-        p.translate(rect.center())
-        p.rotate(90)
-        rect = QRectF(-rect.height() / 2, -rect.width() / 2, rect.height(), rect.width())
+def upright_for_cell(img, rect):
+    if (img.width() > img.height()) != (rect.width() > rect.height()):
+        return img.transformed(QTransform().rotate(90))
+    return img
+
+
+def crop_slack(img, rect, fill):
+    """Return (slack_x, slack_y) in points available for panning inside rect."""
+    mode = normalize_fill_mode(fill)
+    if mode == FILL_FIT or img is None:
+        return 0.0, 0.0
+    u = upright_for_cell(img, rect)
+    s = max(rect.width() / u.width(), rect.height() / u.height())
+    return max(0.0, (u.width() * s - rect.width()) / 2.0), max(0.0, (u.height() * s - rect.height()) / 2.0)
+
+
+def draw_photo(p, img, rect, fill, pan=(0.0, 0.0), adj=None, sharpen_amt=0.0,
+               dpi=600, preview=False, sim_tone=True):
+    """Draw img into rect, rotating when needed, panning crop, and applying
+    color/tone/sharpening at final target resolution."""
+    mode = normalize_fill_mode(fill)
+    do_crop = mode in (FILL_FILL, FILL_MAT)
+    img = upright_for_cell(img, rect)
     sx, sy = rect.width() / img.width(), rect.height() / img.height()
-    s = max(sx, sy) if fill else min(sx, sy)
+    s = max(sx, sy) if do_crop else min(sx, sy)
     dw, dh = img.width() * s, img.height() * s
-    target = QRectF(rect.center().x() - dw / 2, rect.center().y() - dh / 2, dw, dh)
+
+    if not preview:
+        tw, th = max(1, round(dw * dpi / 72.0)), max(1, round(dh * dpi / 72.0))
+        if img.width() > tw or img.height() > th:
+            img = img.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        img = adjust(img, adj, apply_tone=True, sharpen_amt=sharpen_amt)
+    else:
+        img = adjust(img, adj, apply_tone=sim_tone, sharpen_amt=sharpen_amt * 0.45)
+
+    px, py = pan if do_crop else (0.0, 0.0)
+    ox = max(-1.0, min(1.0, px)) * max(0.0, (dw - rect.width()) / 2.0)
+    oy = max(-1.0, min(1.0, py)) * max(0.0, (dh - rect.height()) / 2.0)
+    target = QRectF(rect.center().x() - dw / 2.0 + ox, rect.center().y() - dh / 2.0 + oy, dw, dh)
+    p.save()
     p.setClipRect(rect)
     p.drawImage(target, img)
     p.restore()
 
 
 def render_sheets(paint_page, photos, size, borderless, layout, fill, copies_each=1, only=None,
-                  adj=None, preview=False, geo=None):
+                  adj=None, preview=False, geo=None, crops=None, sharpen_amt=0.0,
+                  dpi=600, sim_tone=True):
     """Calls paint_page(index) -> QPainter for each sheet (or just sheet
     `only`) and draws it.  Returns the number of sheets."""
     count, cols, rows = layout
     seq = [ph for ph in photos for _ in range(copies_each)]
     pages = [seq[i:i + count] for i in range(0, len(seq), count)]
+    page_cells = cells(size, borderless, count, cols, rows, geo, fill)
+    crops = crops or {}
     for i, page in enumerate(pages):
         if only is not None and i != only:
             continue
         p = paint_page(i)
-        for img_path, rect in zip(page, cells(size, borderless, count, cols, rows, geo)):
-            img = adjust(preview_source(img_path) if preview else load_image(img_path), adj)
+        for img_path, rect in zip(page, page_cells):
+            img = preview_source(img_path) if preview else load_image(img_path)
             if img:
-                draw_photo(p, img, rect, fill)
+                draw_photo(p, img, rect, fill, pan=crops.get(img_path, (0.0, 0.0)),
+                           adj=adj, sharpen_amt=sharpen_amt, dpi=dpi,
+                           preview=preview, sim_tone=sim_tone)
     return len(pages)
 
 
-def write_pdf(path, photos, size, borderless, layout, fill, copies_each, adj=None, geo=None):
+def write_pdf(path, photos, size, borderless, layout, fill, copies_each, adj=None, geo=None,
+              crops=None, sharpen_amt=0.0, dpi=600):
     pdf = QPdfWriter(path)
-    pdf.setResolution(300)
+    pdf.setResolution(dpi)
     pdf.setPageLayout(QPageLayout(QPageSize(QSizeF(size['w'], size['h']), QPageSize.Point, 'photo'),
                                   QPageLayout.Portrait, QMarginsF(0, 0, 0, 0)))
     painter = QPainter()
-    scale = 300 / 72.0
+    scale = dpi / 72.0
 
     def page(i):
         if i == 0:
@@ -287,24 +464,28 @@ def write_pdf(path, photos, size, borderless, layout, fill, copies_each, adj=Non
         else:
             pdf.newPage()
         painter.resetTransform()
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
         painter.scale(scale, scale)
         return painter
 
-    n = render_sheets(page, photos, size, borderless, layout, fill, copies_each, adj=adj, geo=geo)
+    n = render_sheets(page, photos, size, borderless, layout, fill, copies_each,
+                      adj=adj, geo=geo, crops=crops, sharpen_amt=sharpen_amt, dpi=dpi)
     if painter.isActive():
         painter.end()
     return n
 
 
-def preview_image(photos, size, borderless, layout, fill, copies_each, page_no, max_px, adj=None, geo=None):
+def preview_image(photos, size, borderless, layout, fill, copies_each, page_no, max_px,
+                  adj=None, geo=None, crops=None, sharpen_amt=0.0, sim_tone=True):
     scale = max_px / max(size['w'], size['h'])
     img = QImage(int(size['w'] * scale), int(size['h'] * scale), QImage.Format_RGB32)
     img.fill(QColor('white'))
     q = QPainter(img)
     q.setRenderHint(QPainter.SmoothPixmapTransform)
     q.scale(scale, scale)
-    pages = render_sheets(lambda i: q, photos, size, borderless, layout, fill, copies_each, only=page_no,
-                          adj=adj, preview=True, geo=geo)
+    pages = render_sheets(lambda i: q, photos, size, borderless, layout, fill, copies_each,
+                          only=page_no, adj=adj, preview=True, geo=geo, crops=crops,
+                          sharpen_amt=sharpen_amt, sim_tone=sim_tone)
     if not borderless:   # show the unprintable margin
         q.setPen(QColor('#d0d0d0'))
         l, b, r, t = size['area']
@@ -385,6 +566,114 @@ class AlignDialog(QDialog):
 
 # ---- window ----
 
+def clean_paper_label(val, raw_lbl):
+    if val in METRIC_PAPER_LABELS:
+        return METRIC_PAPER_LABELS[val]
+    lbl = raw_lbl.replace("'", '"')
+    if val.startswith('square'):
+        m = re.search(r'\[([\d."x]+)', lbl)
+        dim = f' {m.group(1)}' if m else ''
+        return ('Square' + dim).strip()
+    return re.sub(r'\s*\[.*\]', '', lbl).strip()
+
+
+class CropPreviewLabel(QLabel):
+    """Sheet preview widget with 1:1 cursor-locked drag-to-crop and double-click re-center."""
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self._drag_photo = None
+        self._drag_last = None
+        self._drag_slack = (0.0, 0.0)
+        self._pts_per_px = (1.0, 1.0)
+
+    def _hit_test(self, pos):
+        pix = self.pixmap()
+        size = self.owner.size()
+        photos = self.owner.photos()
+        if not pix or pix.isNull() or not size or not photos:
+            return None
+        fill = self.owner.fill.currentData()
+        if normalize_fill_mode(fill) == FILL_FIT:
+            return None
+        ox = (self.width() - pix.width()) / 2.0
+        oy = (self.height() - pix.height()) / 2.0
+        mx, my = pos.x() - ox, pos.y() - oy
+        if mx < 0 or my < 0 or mx >= pix.width() or my >= pix.height():
+            return None
+        borderless = size['name'].endswith('.bl')
+        geo = self.owner.geometry()
+        v = on_paper(size, geo.get('shift', 0.0)) if (borderless and size.get('visible') is not None) else None
+        sheet_w = v.width() if v is not None else size['w']
+        sheet_h = v.height() if v is not None else size['h']
+        pt_x = (v.x() if v is not None else 0.0) + mx * sheet_w / max(1, pix.width())
+        pt_y = (v.y() if v is not None else 0.0) + my * sheet_h / max(1, pix.height())
+
+        count, cols, rows = self.owner.layout_box.currentData()
+        each = self.owner.each.value()
+        seq = [ph for ph in photos for _ in range(each)]
+        page = seq[self.owner.page_no * count:(self.owner.page_no + 1) * count]
+        page_cells = cells(size, borderless, count, cols, rows, geo, fill)
+        pt = QPointF(pt_x, pt_y)
+        for ph, rect in zip(page, page_cells):
+            if rect.contains(pt):
+                img = preview_source(ph)
+                sx, sy = crop_slack(img, rect, fill)
+                if sx > 0.25 or sy > 0.25:
+                    return ph, (sx, sy), (sheet_w / max(1, pix.width()), sheet_h / max(1, pix.height()))
+        return None
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            hit = self._hit_test(e.position())
+            if hit:
+                self._drag_photo, self._drag_slack, self._pts_per_px = hit
+                self._drag_last = e.position()
+                self.setCursor(Qt.ClosedHandCursor)
+                e.accept()
+                return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._drag_photo and self._drag_last is not None:
+            dx = (e.position().x() - self._drag_last.x()) * self._pts_per_px[0]
+            dy = (e.position().y() - self._drag_last.y()) * self._pts_per_px[1]
+            self._drag_last = e.position()
+            px, py = self.owner.crops.get(self._drag_photo, (0.0, 0.0))
+            sx, sy = self._drag_slack
+            if sx > 0.25:
+                px = max(-1.0, min(1.0, px + dx / sx))
+            if sy > 0.25:
+                py = max(-1.0, min(1.0, py + dy / sy))
+            self.owner.crops[self._drag_photo] = (px, py)
+            self.owner.refresh(save=False)
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._drag_photo:
+            self._drag_photo = None
+            self._drag_last = None
+            self.owner.update_preview_cursor()
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            hit = self._hit_test(e.position())
+            if hit:
+                ph = hit[0]
+                if ph in self.owner.crops:
+                    del self.owner.crops[ph]
+                    self.owner.refresh(save=False)
+                e.accept()
+                return
+        super().mouseDoubleClickEvent(e)
+
+
 class PhotoPrint(QMainWindow):
     def __init__(self, files):
         super().__init__()
@@ -393,6 +682,9 @@ class PhotoPrint(QMainWindow):
         self.setAcceptDrops(True)
         self.info = None
         self.page_no = 0
+        self.crops = {}
+        self._pasted_files = []
+        atexit.register(self._cleanup_pasted)
 
         root = QWidget()
         lay = QHBoxLayout(root)
@@ -401,35 +693,70 @@ class PhotoPrint(QMainWindow):
         self.list = QListWidget()
         self.list.setIconSize(QSize(96, 96))
         self.list.setMinimumWidth(240)
-        left.addWidget(QLabel('Photos (drag files here)'))
+        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        left.addWidget(QLabel('Photos (drag or Ctrl+V paste)'))
         left.addWidget(self.list)
         row = QHBoxLayout()
-        add, rem = QPushButton('Add photos...'), QPushButton('Remove')
+        add = QPushButton('Add photos...')
+        rem = QPushButton('Remove')
+        clr = QPushButton('Clear')
+        clr.setFixedWidth(56)
         add.clicked.connect(self.add_dialog)
         rem.clicked.connect(self.remove_selected)
-        row.addWidget(add)
+        clr.clicked.connect(self.clear_photos)
+        row.addWidget(add, 1)
         row.addWidget(rem)
+        row.addWidget(clr)
         left.addLayout(row)
         lay.addLayout(left)
 
         mid = QVBoxLayout()
-        self.preview = QLabel()
+        self.preview = CropPreviewLabel(self)
         self.preview.setAlignment(Qt.AlignCenter)
         self.preview.setMinimumSize(420, 520)
         self.preview.setStyleSheet('background: #5f6368; border-radius: 6px;')
         mid.addWidget(self.preview, 1)
+        self.crop_hint = QLabel('')
+        self.crop_hint.setAlignment(Qt.AlignCenter)
+        self.crop_hint.setStyleSheet('color: #9aa0a6; font-size: 11px;')
+        mid.addWidget(self.crop_hint)
         nav = QHBoxLayout()
         self.prev_btn, self.next_btn = QPushButton('<'), QPushButton('>')
         self.page_lbl = QLabel()
+        self.paper_mat_btn = QPushButton('White Backdrop')
+        self.paper_mat_btn.setCheckable(True)
+        self.paper_mat_btn.setToolTip(
+            'Switch preview background to Paper White (like Lightroom Soft Proofing)\n'
+            'so the dark UI stops making shadows look artificially bright.'
+        )
+        self.paper_mat_btn.toggled.connect(self.on_paper_mat_toggled)
         self.prev_btn.clicked.connect(lambda: self.turn(-1))
         self.next_btn.clicked.connect(lambda: self.turn(1))
         nav.addWidget(self.prev_btn)
         nav.addWidget(self.page_lbl, 1, Qt.AlignCenter)
         nav.addWidget(self.next_btn)
+        nav.addSpacing(8)
+        nav.addWidget(self.paper_mat_btn)
         mid.addLayout(nav)
         lay.addLayout(mid, 1)
 
         form = QFormLayout()
+        self.preset_cb = QComboBox()
+        self.preset_cb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        save_pre_btn = QPushButton('+')
+        save_pre_btn.setFixedWidth(28)
+        save_pre_btn.setToolTip('Save current settings as a reusable preset')
+        save_pre_btn.clicked.connect(self.save_current_preset)
+        del_pre_btn = QPushButton('−')
+        del_pre_btn.setFixedWidth(28)
+        del_pre_btn.setToolTip('Delete selected preset')
+        del_pre_btn.clicked.connect(self.delete_current_preset)
+        pre_row = QHBoxLayout()
+        pre_row.setSpacing(4)
+        pre_row.addWidget(self.preset_cb, 1)
+        pre_row.addWidget(save_pre_btn)
+        pre_row.addWidget(del_pre_btn)
+
         self.printer = QComboBox()
         self.paper = QComboBox()
         self.borderless = QCheckBox('Borderless')
@@ -438,14 +765,21 @@ class PhotoPrint(QMainWindow):
             self.layout_box.addItem('1 photo per sheet' if count == 1 else f'{count} photos per sheet ({cols} x {rows})',
                                     (count, cols, rows))
         self.fill = QComboBox()
-        self.fill.addItem('Fill (crop edges)', True)
-        self.fill.addItem('Fit whole photo', False)
+        self.fill.addItem('Fill (crop edges)', FILL_FILL)
+        self.fill.addItem('Fit whole photo', FILL_FIT)
+        self.fill.addItem('White border (5 mm)', FILL_MAT)
         self.media = QComboBox()
         self.quality = QComboBox()
+        self.sharpen = QComboBox()
+        for lbl, amt in SHARPEN_MODES:
+            self.sharpen.addItem(lbl, amt)
+        self.sharpen.setCurrentIndex(1)  # Standard (Glossy) default
+        self.sharpen.setToolTip('Lightroom-style output sharpening applied at final 600 DPI print size to offset inkjet dot gain.')
         self.each = QSpinBox()
         self.each.setRange(1, 99)
         self.copies = QSpinBox()
         self.copies.setRange(1, 99)
+        form.addRow('Preset', pre_row)
         form.addRow('Printer', self.printer)
         form.addRow('Paper size', self.paper)
         form.addRow('', self.borderless)
@@ -453,8 +787,9 @@ class PhotoPrint(QMainWindow):
         form.addRow('Photo', self.fill)
         form.addRow('Paper type', self.media)
         form.addRow('Quality', self.quality)
-        form.addRow('Prints of each photo', self.each)
-        form.addRow('Copies of the whole job', self.copies)
+        form.addRow('Sharpening', self.sharpen)
+        form.addRow('Prints per photo', self.each)
+        form.addRow('Job copies', self.copies)
         border = QGroupBox('Borderless')
         bform = QFormLayout(border)
         self.extension = QComboBox()
@@ -476,27 +811,65 @@ class PhotoPrint(QMainWindow):
         self.shift.valueChanged.connect(self.geo_changed)
 
         self.sliders = {}
-        color = QGroupBox('Color')
+        self.slider_lbls = {}
+        color = QGroupBox('Color / Print Tone')
         cform = QFormLayout(color)
-        labels = {'brightness': 'Brightness', 'contrast': 'Contrast', 'saturation': 'Saturation',
-                  'cyan': 'Red  <>  Cyan', 'magenta': 'Green  <>  Magenta', 'yellow': 'Blue  <>  Yellow'}
-        self.adj_timer = QTimer(self, singleShot=True, interval=120)
+        labels = {
+            'brightness': 'Brightness:',
+            'shadows': 'Shadows:',
+            'contrast': 'Contrast:',
+            'saturation': 'Saturation:',
+            'cyan': 'Red ↔ Cyan:',
+            'magenta': 'Green ↔ Magenta:',
+            'yellow': 'Blue ↔ Yellow:',
+        }
+        tips = {
+            'brightness': 'Lightroom-style midtone gamma lift (-50..+80). Pure black (0) and white (255) stay pinned.',
+            'shadows': 'Shadow toe lift (0..+50): opens dark hair, trees, and coats where inkjet dye plugs up.',
+            'contrast': 'Smooth S-curve contrast (-50..+50) to keep shadows punchy after midtone lift.',
+        }
+        ranges = {'brightness': (-50, 80), 'shadows': (0, 50)}
+        self.adj_timer = QTimer(self, singleShot=True, interval=90)
         self.adj_timer.timeout.connect(self.refresh)
         for key in ADJUST_KEYS:
             sl = QSlider(Qt.Horizontal)
-            sl.setRange(-50, 50)
-            sl.setTickInterval(25)
-            sl.setTickPosition(QSlider.TicksBelow)
-            sl.valueChanged.connect(lambda _v: self.adj_timer.start())
+            lo, hi = ranges.get(key, (-50, 50))
+            sl.setRange(lo, hi)
             sl.setEnabled(np is not None)
-            cform.addRow(labels[key], sl)
+            if key in tips:
+                sl.setToolTip(tips[key])
+            vl = QLabel('0')
+            vl.setFixedWidth(30)
+            vl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            srow = QHBoxLayout()
+            srow.setSpacing(6)
+            srow.addWidget(sl, 1)
+            srow.addWidget(vl)
+            sl.valueChanged.connect(lambda v, k=key: self._on_slider_changed(k, v))
+            cform.addRow(labels[key], srow)
             self.sliders[key] = sl
-        reset = QPushButton('Reset colors')
-        reset.clicked.connect(lambda: [sl.setValue(0) for sl in self.sliders.values()])
+            self.slider_lbls[key] = vl
+
+        self.sim_boost_cb = QCheckBox('Simulate boost')
+        self.sim_boost_cb.setChecked(False)
+        self.sim_boost_cb.setToolTip(
+            'Off by default (like Lightroom): Brightness/Contrast boost compensates for reflective paper,\n'
+            'so leaving this unchecked avoids making the backlit screen preview look washed out.'
+        )
+        self.sim_boost_cb.toggled.connect(lambda _v: self.refresh(save=False))
+
+        reset = QPushButton('Reset')
+        reset.setFixedWidth(58)
+        reset.clicked.connect(self.reset_colors)
         reset.setEnabled(np is not None)
-        cform.addRow('', reset)
+        crow = QHBoxLayout()
+        crow.addWidget(self.sim_boost_cb, 1)
+        crow.addWidget(reset)
+        cform.addRow('', crow)
         if np is None:
             cform.addRow(QLabel('Install numpy (python-numpy) for color adjustment.'))
+        self.ctrl_btn = QPushButton('Control Panel / Maintenance...')
+        self.ctrl_btn.clicked.connect(lambda: subprocess.Popen([shutil.which('canon-control-panel') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'canon-control-panel')]))
         self.print_btn = QPushButton('Print')
         self.print_btn.setDefault(True)
         self.print_btn.setMinimumHeight(40)
@@ -509,34 +882,175 @@ class PhotoPrint(QMainWindow):
         self.status = QLabel()
         self.status.setWordWrap(True)
         side.addWidget(self.status)
+        side.addWidget(self.ctrl_btn)
         side.addWidget(self.print_btn)
-        lay.addLayout(side)
+        side_w = QWidget()
+        side_w.setLayout(side)
+        side_w.setMinimumWidth(355)
+        side_w.setMaximumWidth(400)
+        lay.addWidget(side_w)
         self.setCentralWidget(root)
+
+        QShortcut(QKeySequence.Paste, self, self.paste_clipboard)
+        QShortcut(QKeySequence.Delete, self.list, self.remove_selected)
 
         queues, default = printers()
         self.printer.addItems(queues)
         if default in queues:
             self.printer.setCurrentText(default)
         self.printer.currentTextChanged.connect(self.load_printer)
-        for w in (self.paper, self.layout_box, self.fill, self.media, self.quality):
+        for w in (self.paper, self.layout_box, self.fill, self.media, self.quality, self.sharpen):
             w.currentIndexChanged.connect(self.refresh)
         self.borderless.toggled.connect(self.borderless_changed)
         self.each.valueChanged.connect(self.refresh)
         self.paper.currentIndexChanged.connect(self.paper_changed)
         self.layout_box.currentIndexChanged.connect(self.paper_changed)
+        self.reload_presets_combo()
+        self.preset_cb.activated.connect(self.apply_selected_preset)
         self.load_printer(self.printer.currentText())
         self.add_files(files)
+
+    def _cleanup_pasted(self):
+        for p in self._pasted_files:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    def on_paper_mat_toggled(self, checked):
+        bg = '#f2f0eb' if checked else '#5f6368'
+        fg = '#202124' if checked else '#e8eaed'
+        self.preview.setStyleSheet(f'background: {bg}; color: {fg}; border-radius: 6px;')
+        self.refresh(save=False)
+
+    def _on_slider_changed(self, key, val):
+        self.slider_lbls[key].setText(f'{val:+d}' if val else '0')
+        if key in ('brightness', 'shadows', 'contrast') and not self.sim_boost_cb.isChecked():
+            return
+        self.adj_timer.start()
+
+    def set_slider_silent(self, key, val):
+        sl = self.sliders[key]
+        val = max(sl.minimum(), min(sl.maximum(), int(val)))
+        sl.blockSignals(True)
+        sl.setValue(val)
+        sl.blockSignals(False)
+        self.slider_lbls[key].setText(f'{val:+d}' if val else '0')
+
+    def reset_colors(self):
+        for k in ADJUST_KEYS:
+            self.set_slider_silent(k, 0)
+        self.refresh(save=False)
+
+    def reload_presets_combo(self):
+        self.preset_cb.blockSignals(True)
+        self.preset_cb.clear()
+        self.preset_cb.addItem('Select preset...', None)
+        for p in load_presets():
+            self.preset_cb.addItem(p['name'], p)
+        self.preset_cb.blockSignals(False)
+
+    def apply_selected_preset(self, idx):
+        p = self.preset_cb.itemData(idx)
+        if not p or not self.info:
+            return
+        self._loading = True
+        if 'paper' in p and self.paper.findData(p['paper']) >= 0:
+            self.paper.setCurrentIndex(self.paper.findData(p['paper']))
+        if 'layout' in p and 0 <= p['layout'] < self.layout_box.count():
+            self.layout_box.setCurrentIndex(p['layout'])
+        if 'fill' in p and 0 <= p['fill'] < self.fill.count():
+            self.fill.setCurrentIndex(p['fill'])
+        if 'media' in p and self.media.findData(p['media']) >= 0:
+            self.media.setCurrentIndex(self.media.findData(p['media']))
+        if 'quality' in p and self.quality.findData(p['quality']) >= 0:
+            self.quality.setCurrentIndex(self.quality.findData(p['quality']))
+        if 'sharpen' in p and 0 <= p['sharpen'] < self.sharpen.count():
+            self.sharpen.setCurrentIndex(p['sharpen'])
+        self.set_slider_silent('brightness', p.get('brightness', 0))
+        self.set_slider_silent('shadows', p.get('shadows', 0))
+        self.set_slider_silent('contrast', p.get('contrast', 0))
+        self._loading = False
+        self.paper_changed()
+        if 'borderless' in p and self.borderless.isEnabled():
+            self.borderless.setChecked(bool(p['borderless']))
+        self.refresh()
+
+    def save_current_preset(self):
+        b = self.sliders['brightness'].value()
+        s = self.sliders['shadows'].value()
+        c = self.sliders['contrast'].value()
+        parts = []
+        if b:
+            parts.append(f'B{b:+d}')
+        if s:
+            parts.append(f'S+{s}')
+        if c:
+            parts.append(f'C{c:+d}')
+        boost_tag = f' [{" ".join(parts)}]' if parts else ''
+        default_name = (f'{self.paper.currentText()}{" Borderless" if self.borderless.isChecked() else ""} — '
+                        f'{self.media.currentText()} ({self.quality.currentText()}){boost_tag}')
+        name, ok = QInputDialog.getText(self, 'Save Quick Preset', 'Preset name:', text=default_name)
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        presets = [p for p in load_presets() if p.get('name') != name]
+        new_p = {
+            'name': name,
+            'paper': self.paper.currentData(),
+            'borderless': self.borderless.isChecked(),
+            'media': self.media.currentData(),
+            'quality': self.quality.currentData(),
+            'layout': self.layout_box.currentIndex(),
+            'fill': self.fill.currentIndex(),
+            'sharpen': self.sharpen.currentIndex(),
+            'brightness': b,
+            'shadows': s,
+            'contrast': c,
+        }
+        presets.insert(0, new_p)
+        save_presets(presets)
+        self.reload_presets_combo()
+        self.preset_cb.setCurrentIndex(1)
+
+    def delete_current_preset(self):
+        p = self.preset_cb.currentData()
+        if not p:
+            return
+        presets = [x for x in load_presets() if x.get('name') != p.get('name')]
+        save_presets(presets)
+        self.reload_presets_combo()
 
     # photos
     def add_files(self, files):
         for f in files:
-            img = preview_source(f) if os.path.isfile(f) else None
-            if img is not None:
-                item = QListWidgetItem(QIcon(QPixmap.fromImage(img.scaled(
-                    96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation))), os.path.basename(f))
+            if not f or not os.path.isfile(f):
+                continue
+            prev = preview_source(f)
+            if prev is not None:
+                thumb = prev.scaled(96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                item = QListWidgetItem(QIcon(QPixmap.fromImage(thumb)), os.path.basename(f))
                 item.setData(Qt.UserRole, f)
                 self.list.addItem(item)
+                QApplication.processEvents()
         self.refresh()
+
+    def paste_clipboard(self):
+        cb = QApplication.clipboard()
+        md = cb.mimeData()
+        if md and md.hasUrls():
+            local = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+            if local:
+                self.add_files(local)
+                return
+        img = cb.image()
+        if not img.isNull():
+            img = to_srgb(img)
+            fd, path = tempfile.mkstemp(suffix='.png', prefix='canon-pasted-')
+            os.close(fd)
+            if img.save(path, 'PNG'):
+                self._pasted_files.append(path)
+                self.add_files([path])
 
     def photos(self):
         return [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
@@ -548,6 +1062,12 @@ class PhotoPrint(QMainWindow):
     def remove_selected(self):
         for item in self.list.selectedItems():
             self.list.takeItem(self.list.row(item))
+        self.refresh()
+
+    def clear_photos(self):
+        self.list.clear()
+        self.crops.clear()
+        self.page_no = 0
         self.refresh()
 
     def dragEnterEvent(self, e):
@@ -567,9 +1087,13 @@ class PhotoPrint(QMainWindow):
             self.status.setText('Could not read the printer settings. Is the printer set up (canonctl setup)?')
         else:
             sizes = self.info['sizes']
-            for n in base_sizes(sizes):
-                label = re.sub(r'\s*\[.*\]', '', sizes[n]['label']).replace("'", '"')
-                self.paper.addItem(label, n)
+            prim, sec = base_sizes(sizes)
+            for n in prim:
+                self.paper.addItem(clean_paper_label(n, sizes[n]['label']), n)
+            if prim and sec:
+                self.paper.insertSeparator(self.paper.count())
+            for n in sec:
+                self.paper.addItem(clean_paper_label(n, sizes[n]['label']), n)
             i = self.paper.findData('4x6')
             self.paper.setCurrentIndex(max(i, 0))
             for name, label in self.info['media']:
@@ -585,8 +1109,39 @@ class PhotoPrint(QMainWindow):
         if hasattr(self, 'extension'):
             self.extension.setCurrentIndex(saved.get('extension', 1))
             self.shift.setValue(saved.get('shift', 0.0))
+        if 'paper' in saved and self.paper.findData(saved['paper']) >= 0:
+            self.paper.setCurrentIndex(self.paper.findData(saved['paper']))
+        if 'layout' in saved and 0 <= saved['layout'] < self.layout_box.count():
+            self.layout_box.setCurrentIndex(saved['layout'])
+        if 'fill' in saved and 0 <= saved['fill'] < self.fill.count():
+            self.fill.setCurrentIndex(saved['fill'])
+        if 'media' in saved and self.media.findData(saved['media']) >= 0:
+            self.media.setCurrentIndex(self.media.findData(saved['media']))
+        if 'quality' in saved and self.quality.findData(saved['quality']) >= 0:
+            self.quality.setCurrentIndex(self.quality.findData(saved['quality']))
+        if 'sharpen' in saved and 0 <= saved['sharpen'] < self.sharpen.count():
+            self.sharpen.setCurrentIndex(saved['sharpen'])
         self._loading = False
         self.paper_changed()
+        if 'borderless' in saved and self.borderless.isEnabled():
+            self.borderless.setChecked(bool(saved['borderless']))
+
+    def save_prefs(self):
+        q = self.printer.currentText()
+        if q and not getattr(self, '_loading', False):
+            cfg = load_config()
+            cfg[q] = {
+                'extension': self.extension.currentIndex(),
+                'shift': self.shift.value(),
+                'paper': self.paper.currentData(),
+                'borderless': self.borderless.isChecked(),
+                'layout': self.layout_box.currentIndex(),
+                'fill': self.fill.currentIndex(),
+                'media': self.media.currentData(),
+                'quality': self.quality.currentData(),
+                'sharpen': self.sharpen.currentIndex(),
+            }
+            save_config(cfg)
 
     def size(self):
         if not self.info:
@@ -624,11 +1179,7 @@ class PhotoPrint(QMainWindow):
         return {'bleed': self.extension.currentData(), 'shift': self.shift.value()}
 
     def geo_changed(self, *_):
-        q = self.printer.currentText()
-        if q and not getattr(self, '_loading', False):
-            cfg = load_config()
-            cfg[q] = {'extension': self.extension.currentIndex(), 'shift': self.shift.value()}
-            save_config(cfg)
+        self.save_prefs()
         self.refresh()
 
     def alignment(self):
@@ -658,20 +1209,32 @@ class PhotoPrint(QMainWindow):
     def adjustments(self):
         return {k: sl.value() for k, sl in self.sliders.items()}
 
+    def update_preview_cursor(self):
+        can_crop = bool(self.photos()) and normalize_fill_mode(self.fill.currentData()) != FILL_FIT
+        self.preview.setCursor(Qt.OpenHandCursor if can_crop else Qt.ArrowCursor)
+        self.crop_hint.setText('Drag photo to adjust crop  •  Double-click photo to center' if can_crop else '')
+
     # preview
-    def refresh(self, *_):
+    def refresh(self, *_, save=True):
+        if save:
+            self.save_prefs()
         size, photos = self.size(), self.photos()
         if not size or not photos:
-            self.preview.setText('Add photos to see a preview' if size else '')
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText('Add photos (or Ctrl+V paste) to see a preview' if size else '')
             self.page_lbl.setText('')
             self.print_btn.setEnabled(False)
+            self.update_preview_cursor()
             return
+        sh_amt = float(self.sharpen.currentData() or 0.0) if np is not None else 0.0
         img, pages = preview_image(photos, size, self.size()['name'].endswith('.bl'),
                                    self.layout_box.currentData(), self.fill.currentData(), self.each.value(),
-                                   min(self.page_no, 10 ** 6), 900, self.adjustments(), self.geometry())
+                                   min(self.page_no, 10 ** 6), 900, self.adjustments(), self.geometry(),
+                                   crops=self.crops, sharpen_amt=sh_amt,
+                                   sim_tone=self.sim_boost_cb.isChecked())
         if self.page_no >= pages:
             self.page_no = pages - 1
-            return self.refresh()
+            return self.refresh(save=False)
         pix = QPixmap.fromImage(img).scaled(self.preview.size() - QSize(24, 24), Qt.KeepAspectRatio,
                                             Qt.SmoothTransformation)
         self.preview.setPixmap(pix)
@@ -680,24 +1243,27 @@ class PhotoPrint(QMainWindow):
         self.next_btn.setEnabled(self.page_no < pages - 1)
         self.print_btn.setEnabled(True)
         self.print_btn.setText(f'Print {pages * self.copies.value()} sheet' + ('s' if pages * self.copies.value() > 1 else ''))
+        self.update_preview_cursor()
 
     def turn(self, d):
         self.page_no = max(0, self.page_no + d)
-        self.refresh()
+        self.refresh(save=False)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.refresh()
+        self.refresh(save=False)
 
     # print
     def do_print(self):
         size, photos = self.size(), self.photos()
         queue = self.printer.currentText()
+        sh_amt = float(self.sharpen.currentData() or 0.0) if np is not None else 0.0
         fd, pdf = tempfile.mkstemp(suffix='.pdf', prefix='canon-photo-')
         os.close(fd)
         try:
             pages = write_pdf(pdf, photos, size, size['name'].endswith('.bl'), self.layout_box.currentData(),
-                              self.fill.currentData(), self.each.value(), self.adjustments(), self.geometry())
+                              self.fill.currentData(), self.each.value(), self.adjustments(), self.geometry(),
+                              crops=self.crops, sharpen_amt=sh_amt, dpi=600)
             cmd = ['lp', '-d', queue, '-t', f'Photos ({len(photos)})', '-n', str(self.copies.value()),
                    '-o', f'PageSize={size["name"]}', '-o', 'ColorModel=RGB', '-o', 'print-color-mode=color',
                    '-o', 'CNSkipPreview=True']
@@ -708,8 +1274,10 @@ class PhotoPrint(QMainWindow):
             r = subprocess.run(cmd + [pdf], capture_output=True, text=True)
             if r.returncode:
                 raise RuntimeError(r.stderr.strip())
-            self.status.setText(f'Sent {pages} sheet(s) to {queue}. Load {self.media.currentText()} '
-                                f'({self.paper.currentText()}) in the rear tray.')
+            total = pages * self.copies.value()
+            noun = 'sheet' if total == 1 else 'sheets'
+            self.status.setText(f'Sent {total} {noun} at 600 DPI to {queue}.\n'
+                                f'Load {self.media.currentText()} ({self.paper.currentText()}) in the rear tray.')
         except Exception as e:
             QMessageBox.critical(self, 'Print failed', str(e))
         finally:
@@ -750,9 +1318,16 @@ def main():
     app.setApplicationName('Canon Photo Print')
     app.setDesktopFileName('canon-photo-print')
     w = PhotoPrint([a for a in sys.argv[1:] if not a.startswith('-')])
-    w.resize(1180, 720)
+    screen = app.primaryScreen()
+    if screen:
+        avail = screen.availableGeometry()
+        w.resize(min(1200, max(820, avail.width() - 80)),
+                 min(790, max(620, avail.height() - 70)))
+    else:
+        w.resize(1180, 760)
     w.show()
     rc = app.exec()
+    w._cleanup_pasted()
     # signal lambdas keep the window alive past the QApplication, which can
     # crash at interpreter exit; destroy it while the application still exists
     import shiboken6
