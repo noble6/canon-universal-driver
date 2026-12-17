@@ -5,6 +5,7 @@ An open-source CUPS driver for Canon inkjet printers on Linux, covering the PIXM
 [![CI](https://github.com/noble6/canon-universal-driver/actions/workflows/ci.yml/badge.svg)](https://github.com/noble6/canon-universal-driver/actions/workflows/ci.yml)
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
 ![Models: 164](https://img.shields.io/badge/models-164-informational)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/nobleactual6)
 
 If you kept a Windows partition only because your Canon printer or its maintenance tools did not work on Linux, this project is for you.
 
@@ -184,6 +185,10 @@ canonctl detect
 ## Contributing
 
 Hardware reports are the most valuable contribution: does your model print, do the margins look right, does the paper-out alert appear? See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports should include the output of `canonctl detect`, `canonctl doctor` and, for status problems, `sudo canonctl report`.
+
+## Support
+
+If this driver brought your Canon printer back to life on Linux, you can [buy me a coffee](https://buymeacoffee.com/nobleactual6). It is never required: this driver stays free and open source for everyone.
 
 ## License
 
