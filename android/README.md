@@ -16,6 +16,10 @@ Prints to Canon IVEC printers (PIXMA, MAXIFY, G series) over USB or Wi-Fi, from 
 2. Settings > Connected devices > Printing (or the button in the app): turn on **IVEC Print**.
 3. Print from any app and pick the Canon printer.
 
+### Labels and forms
+
+By default pages are fitted into the printable area, so nothing is cut off but everything shrinks slightly. For labels, set **Scaling** to **Actual size** in the app (or per print under More options): the page prints 1:1, and only what lies in the printer's unprintable margins is cut off. Print the **alignment page**, measure where its 10 mm lines land, and correct with the offsets and the width and height percentages.
+
 ### Wi-Fi
 
 Tap **Find Wi-Fi printers** in the app. The phone must be on the same network as the printer, or on the printer's own Wireless Direct Wi-Fi. **Add a Wi-Fi printer by address** takes its IP address if the search does not find it. Tested on a G3010 over Wireless Direct. Some ROMs can switch off network access per app; if nothing is found, allow it for IVEC Print in its app info. Cancelling drops the connection; it cannot reset the printer like over USB.

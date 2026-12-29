@@ -7,17 +7,18 @@ import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import io.github.noble6.canonivec.core.IvecPrintJob
 import io.github.noble6.canonivec.core.JobCancelledException
+import io.github.noble6.canonivec.core.Placement
 
 /**
  * Lays PDF pages out on the printer's print area and feeds them to the job
  * row by row.  Pages are rendered in horizontal bands so a 600 dpi page
  * never has to fit in memory at once.
  *
- * Layout matches the Linux filter: the page is fitted into the printable
- * area (keeping its aspect), and on borderless sizes it fills the whole
- * borderless area, which runs a little past the paper edges.
+ * Placement decides the layout: fitted into the printable area like the
+ * Linux filter (filling the borderless area on borderless sizes), or at
+ * actual size with the user's offsets and scale.
  */
-class PageRenderer(private val pdf: PdfRenderer, private val job: IvecPrintJob) {
+class PageRenderer(private val pdf: PdfRenderer, private val job: IvecPrintJob, private val placement: Placement) {
     private val outW = job.outWidth
     private val outH = job.outHeight
     private val band = maxOf(16, minOf(512, (24 shl 20) / (outW * 4)))
@@ -71,22 +72,10 @@ class PageRenderer(private val pdf: PdfRenderer, private val job: IvecPrintJob) 
 
     /** Page points to print-area pixels. */
     private fun layout(pw: Float, ph: Float, turn180: Boolean): Matrix {
-        val m = Matrix()
-        var w = pw
-        var h = ph
-        // a landscape page on portrait paper is turned a quarter
-        if ((pw > ph) != (outW > outH) && pw != ph) {
-            m.postRotate(90f)
-            m.postTranslate(ph, 0f)
-            w = ph; h = pw
+        val t = placement.transform(pw.toDouble(), ph.toDouble(), job.settings.size, job.resolution, outW, outH, turn180)
+        return Matrix().apply {
+            setValues(floatArrayOf(t.a.toFloat(), t.b.toFloat(), t.c.toFloat(), t.d.toFloat(), t.e.toFloat(), t.f.toFloat(), 0f, 0f, 1f))
         }
-        val kx = outW / w
-        val ky = outH / h
-        val k = if (job.settings.size.borderless) maxOf(kx, ky) else minOf(kx, ky)
-        m.postScale(k, k)
-        m.postTranslate((outW - w * k) / 2f, (outH - h * k) / 2f)
-        if (turn180) m.postRotate(180f, outW / 2f, outH / 2f)
-        return m
     }
 
     fun recycle() = bitmap.recycle()

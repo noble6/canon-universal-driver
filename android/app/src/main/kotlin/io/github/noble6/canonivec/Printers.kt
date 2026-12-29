@@ -48,6 +48,16 @@ object Printers {
 
     const val UNSUPPORTED = "This printer is not supported yet: it only takes Canon's older BJRaster3 page format."
 
+    /** Saved page placement for [model]; [scaling] ("fit" / "actual") overrides the saved mode for one job. */
+    fun placement(ctx: Context, model: Model, scaling: String? = null): io.github.noble6.canonivec.core.Placement {
+        val p = prefs(ctx)
+        fun num(k: String, def: Double) = p.getString("$k:${model.id}", null)?.toDoubleOrNull() ?: def
+        return io.github.noble6.canonivec.core.Placement(
+            actualSize = (scaling ?: p.getString("scaling:${model.id}", "fit")) == "actual",
+            offsetXmm = num("offsetX", 0.0), offsetYmm = num("offsetY", 0.0),
+            scaleX = num("scaleX", 100.0) / 100, scaleY = num("scaleY", 100.0) / 100)
+    }
+
     /** The printer's IEEE 1284 device ID, read once per connection. */
     fun deviceId(ctx: Context, d: Dev): String? {
         if (d is NetDev) return d.deviceId.ifEmpty { null }

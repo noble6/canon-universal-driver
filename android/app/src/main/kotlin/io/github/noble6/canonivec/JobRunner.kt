@@ -45,6 +45,7 @@ class JobRunner(
     private val localId = info.printerId?.localId
     private val mediaOption = job.getAdvancedStringOption(PrintOptionsActivity.OPT_MEDIA)
     private val qualityOption = job.getAdvancedStringOption(PrintOptionsActivity.OPT_QUALITY)
+    private val scalingOption = job.getAdvancedStringOption(PrintOptionsActivity.OPT_SCALING)
     private val data: ParcelFileDescriptor? = job.document.data
 
     fun start() {
@@ -80,7 +81,9 @@ class JobRunner(
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { pdf ->
                     landscape = pdf.openPage(0).use { it.width > it.height }
-                    val r = PageRenderer(pdf, ivec)
+                    // the ruler sheet always prints at actual size, to show where things land
+                    val scaling = if (info.label == AlignmentPage.TITLE) "actual" else scalingOption
+                    val r = PageRenderer(pdf, ivec, Printers.placement(service, model, scaling))
                     val sequence = pageSequence(pdf.pageCount, info.copies.coerceAtLeast(1), settings.duplex != Duplex.NONE)
                     sequence.forEachIndexed { i, page ->
                         status("Preparing page ${i + 1} of ${sequence.size}")

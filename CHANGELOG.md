@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- IVEC Print (Android): **Actual size (100%)** printing, so labels and forms land where they were designed instead of shrinking into the printable area (the bottom rows crept upwards). Offsets in mm, separate width and height scale, an alignment page to measure them, all saved per printer; scaling can also be chosen per print under More options (#10).
+
 ## 1.9.3
 
 - `canonctl setup --wifi` finds the printer on the network (home Wi-Fi, LAN or the printer's own Wireless Direct) and adds it as "Canon G3010 (Wi-Fi)", so print dialogs tell it apart from the USB queue. Wi-Fi printing and maintenance verified on a G3010.

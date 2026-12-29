@@ -225,8 +225,38 @@ class MainActivity : Activity() {
             prefs.getString("media:${model.id}", null)) { v ->
             prefs.edit().apply { if (v == null) remove("media:${model.id}") else putString("media:${model.id}", v) }.apply()
         }
-        col.addView(text("These apply to every print. You can also change them per print under More options " +
-            "in the print dialog.", 13f))
+        spinner("Scaling", listOf("fit", "actual"), listOf("Fit to printable area (nothing is cut off)",
+            "Actual size, 100% (for labels and forms)"), prefs.getString("scaling:${model.id}", "fit")) {
+            prefs.edit().putString("scaling:${model.id}", it).apply()
+        }
+        col.addView(text("Fine adjustment (mm and %). Measure with the alignment page.", 13f))
+        fun number(label: String, key: String, def: String) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(text(label), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(android.widget.EditText(this).apply {
+                setText(prefs.getString("$key:${model.id}", def))
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or
+                    android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+                isSingleLine = true
+                addTextChangedListener(object : android.text.TextWatcher {
+                    override fun afterTextChanged(s: android.text.Editable) {
+                        val v = s.toString().trim().replace(',', '.')
+                        if (v.isEmpty()) prefs.edit().remove("$key:${model.id}").apply()
+                        else if (v.toDoubleOrNull() != null) prefs.edit().putString("$key:${model.id}", v).apply()
+                    }
+                    override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                    override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                })
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            col.addView(row)
+        }
+        number("Move right (mm, minus = left)", "offsetX", "0")
+        number("Move down (mm, minus = up)", "offsetY", "0")
+        number("Width (%)", "scaleX", "100")
+        number("Height (%)", "scaleY", "100")
+        col.addView(button("Print alignment page") { AlignmentPage.print(this) })
+        col.addView(text("These apply to every print. Paper type, quality and scaling can also be changed per print " +
+            "under More options in the print dialog.", 13f))
     }
 
     private fun maintenance(d: Dev, model: Model) {

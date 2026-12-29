@@ -24,6 +24,7 @@ class PrintOptionsActivity : Activity() {
     private var info: PrintJobInfo? = null
     private var media: String? = null
     private var quality: String? = null
+    private var scaling: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -82,6 +83,17 @@ class PrintOptionsActivity : Activity() {
         }
         col.addView(qg)
 
+        heading("Scaling")
+        scaling = info?.getAdvancedStringOption(OPT_SCALING) ?: prefs.getString("scaling:${model.id}", "fit")
+        col.addView(group(listOf<Pair<String?, String>>("fit" to "Fit to printable area (nothing is cut off)",
+            "actual" to "Actual size, 100% (labels and forms; the edges are cut off)"), scaling) { picked ->
+            scaling = picked
+            publish()
+        })
+        col.addView(TextView(this).apply {
+            text = "Offsets and scale for actual size are in the IVEC Print app, with a ruler page to measure them."
+        })
+
         if (model.manualDuplex) {
             heading("2-sided printing")
             col.addView(TextView(this).apply {
@@ -98,11 +110,13 @@ class PrintOptionsActivity : Activity() {
         val b = PrintJobInfo.Builder(i)
         media?.let { b.putAdvancedOption(OPT_MEDIA, it) }
         quality?.let { b.putAdvancedOption(OPT_QUALITY, it) }
+        scaling?.let { b.putAdvancedOption(OPT_SCALING, it) }
         setResult(RESULT_OK, Intent().putExtra(PrintService.EXTRA_PRINT_JOB_INFO, b.build()))
     }
 
     companion object {
         const val OPT_MEDIA = "io.github.noble6.canonivec.media"
         const val OPT_QUALITY = "io.github.noble6.canonivec.quality"
+        const val OPT_SCALING = "io.github.noble6.canonivec.scaling"
     }
 }
