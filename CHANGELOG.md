@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.9.4
 
-- IVEC Print (Android): **Actual size (100%)** printing, so labels and forms land where they were designed instead of shrinking into the printable area (the bottom rows crept upwards). Offsets in mm, separate width and height scale, an alignment page to measure them, all saved per printer; scaling can also be chosen per print under More options (#10).
+- IVEC Print (Android): **Actual size (100%)** printing, so labels and forms land where they were designed instead of shrinking into the printable area (the bottom rows crept upwards). Offsets in mm, separate width and height scale, an alignment page to measure them, all saved per printer; scaling can also be chosen per print under More options (#10). Verified on a G3010: the 50 mm lines land at 50 mm after correcting the printer's own 3.2 mm sideways offset.
 
 ## 1.9.3
 

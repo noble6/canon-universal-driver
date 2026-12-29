@@ -18,7 +18,7 @@ Prints to Canon IVEC printers (PIXMA, MAXIFY, G series) over USB or Wi-Fi, from 
 
 ### Labels and forms
 
-By default pages are fitted into the printable area, so nothing is cut off but everything shrinks slightly. For labels, set **Scaling** to **Actual size** in the app (or per print under More options): the page prints 1:1, and only what lies in the printer's unprintable margins is cut off. Print the **alignment page**, measure where its 10 mm lines land, and correct with the offsets and the width and height percentages.
+By default pages are fitted into the printable area, so nothing is cut off but everything shrinks slightly. For labels, set **Scaling** to **Actual size** in the app (or per print under More options): the page prints 1:1, and only what lies in the printer's unprintable margins is cut off. Print the **alignment page**, measure where its 10 mm lines land, and correct with the offsets and the width and height percentages. Measure the lines, not the white strips at the edges: those show where the printer can put ink and do not move with the offsets.
 
 ### Wi-Fi
 

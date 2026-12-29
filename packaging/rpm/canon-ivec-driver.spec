@@ -1,5 +1,5 @@
 %global debug_package %{nil}
-%{!?pkgver: %global pkgver 1.9.3}
+%{!?pkgver: %global pkgver 1.9.4}
 
 Name:           canon-ivec-driver
 Version:        %{pkgver}
