@@ -3,6 +3,10 @@
 ## 1.9.4
 
 - IVEC Print (Android): **Actual size (100%)** printing, so labels and forms land where they were designed instead of shrinking into the printable area (the bottom rows crept upwards). Offsets in mm, separate width and height scale, an alignment page to measure them, all saved per printer; scaling can also be chosen per print under More options (#10). Verified on a G3010: the 50 mm lines land at 50 mm after correcting the printer's own 3.2 mm sideways offset.
+- **Canon Printer Control Panel** (`canon-control-panel`): default paper, media and quality, ink and maintenance cartridge levels over IPP, and the maintenance commands your model supports (by danielmagne, #6).
+- Optional **print preview** before a job reaches the printer (*Preview Before Printing* / `CNPrintPreview`, `canon-print-preview`); off by default (by danielmagne, #7).
+- Canon Photo Print: sRGB colour profile conversion, sharpening at 600 dpi, drag to crop, 5 mm border option, paste photos and sorted paper lists (by danielmagne, #8).
+- **Fedora and Fedora Atomic** (Aurora, Bazzite, Bluefin, Silverblue, Kinoite): an `.rpm` in every release (by danielmagne, #9).
 
 ## 1.9.3
 
